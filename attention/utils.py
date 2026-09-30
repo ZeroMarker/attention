@@ -1,4 +1,4 @@
-"""Attention-mask helpers.
+"""Mask helpers and shared numerics for the model.
 
 All masks are boolean tensors where ``True`` means "attend" and ``False``
 means "mask out" (the corresponding logit is set to ``-inf`` before softmax).
@@ -6,6 +6,7 @@ means "mask out" (the corresponding logit is set to ``-inf`` before softmax).
 from __future__ import annotations
 
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 
 
@@ -38,7 +39,9 @@ def build_self_attention_mask(
     seq = tokens.size(-1)
     pad = make_padding_mask(tokens, pad_id)  # (batch, seq)
     pad = pad.unsqueeze(1).unsqueeze(2)  # (batch, 1, 1, seq)
-    mask = pad.expand(-1, -1, seq, seq).to(device)
+    # materialize the (batch, 1, seq, seq) broadcast so every return value is a
+    # real contiguous tensor, whichever branch is taken
+    mask = pad.expand(-1, -1, seq, seq).to(device).contiguous()
     if causal:
         causal_mask = make_causal_mask(seq, device).unsqueeze(0).unsqueeze(0)
         mask = mask & causal_mask
@@ -73,3 +76,21 @@ def softmax_attention(scores: torch.Tensor) -> torch.Tensor:
     """
     weights = F.softmax(scores, dim=-1)
     return torch.nan_to_num(weights, nan=0.0)
+
+
+def initialize_weights(module: nn.Module) -> None:
+    """Apply the paper's Xavier uniform initialization in place.
+
+    Section 3.4 of "Attention Is All You Need" replaces the framework default
+    with Xavier (Glorot) uniform for every parameter matrix, which keeps the
+    scale of activations stable across the post-norm residual stream.  PyTorch's
+    default for ``nn.Linear`` is Kaiming uniform, whose standard deviation
+    differs measurably for these layer shapes, so the default is overridden
+    here.  Biases are zeroed and ``LayerNorm`` affine parameters are left at
+    their (already correct) defaults of one and zero.
+    """
+    for submodule in module.modules():
+        if isinstance(submodule, (nn.Linear, nn.Embedding)):
+            nn.init.xavier_uniform_(submodule.weight)
+            if isinstance(submodule, nn.Linear) and submodule.bias is not None:
+                nn.init.zeros_(submodule.bias)

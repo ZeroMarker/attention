@@ -23,7 +23,7 @@ import torch.nn as nn
 from .config import TransformerConfig
 from .embeddings import PositionalEncoding, TokenEmbedding
 from .encoder import Encoder, EncoderLayer
-from .utils import build_self_attention_mask
+from .utils import build_self_attention_mask, initialize_weights
 
 
 class CausalLM(nn.Module):
@@ -65,6 +65,8 @@ class CausalLM(nn.Module):
         )
         self.blocks = Encoder(block, config.n_layers)
         self.output_proj = nn.Linear(config.d_model, config.vocab_size, bias=False)
+
+        initialize_weights(self)
 
     def forward(self, tokens: torch.Tensor) -> torch.Tensor:
         """Return next-token logits of shape ``(batch, seq, vocab_size)``.

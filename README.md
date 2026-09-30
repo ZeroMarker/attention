@@ -6,7 +6,7 @@ A readable, from-scratch PyTorch implementation of the Transformer from
 decoder-only causal language model that the modern LLM path is built on.
 
 > **Status: MVP.** Both model families run training forward passes and batched
-> greedy decoding. There is no training loop, tokenizer, KV cache, or sampling
+> greedy decoding. There is no training loop, tokenizer, or sampling
 > yet; see [ROADMAP.md](ROADMAP.md).
 
 ## Model families
@@ -32,8 +32,9 @@ near-identical layer class that would have to be kept in sync.
 - Automatic source-padding, target-padding, causal, and cross-attention masks
 - Batched greedy generation with optional EOS early stopping
 - Decoder-only causal language model with greedy continuation
-- Tests for components, masking, end-to-end shape behavior, training, and
-  generation
+- Xavier uniform initialization (paper §3.4)
+- Tests for components, masking, end-to-end shape behavior, training,
+  generation, and initialization
 
 The implementation intentionally uses explicit PyTorch tensor operations
 instead of `torch.nn.Transformer`, making the model useful as a compact
@@ -56,6 +57,13 @@ educational reference.
 Every sublayer uses a residual connection followed by layer normalization,
 matching the post-norm layout in the paper.
 
+Weight matrices use **Xavier (Glorot) uniform** initialization as specified in
+§3.4 of the paper, and linear biases start at zero — see
+`initialize_weights` in `attention.utils`. PyTorch's default is Kaiming
+uniform, whose standard deviation is measurably smaller for these layer
+shapes; in the post-norm layout that shrinks the residual stream between
+layers. `LayerNorm` affine parameters keep their defaults of one and zero.
+
 `CausalLM` drops cross-attention and the source side entirely:
 
 ```
@@ -70,7 +78,7 @@ Two consequences worth knowing:
   enforces causality, and the model has no source sequence at all — so
   `generate()` takes a prompt instead of a `src`.
 - Positions are still absolute sinusoids. RoPE, RMSNorm, SwiGLU, and GQA are
-  §1.2 of the roadmap; the KV cache is §1.3.
+  §1.2 of the roadmap.
 
 ## Installation
 
@@ -85,16 +93,19 @@ python -m venv .venv
 pip install -r requirements.txt
 ```
 
+Alternatively, install the package in editable mode with the test dependency:
+
+```bash
+pip install -e ".[dev]"
+```
+
 Run the test suite from the repository root:
 
 ```bash
 python -m pytest
 ```
 
-The package is imported from the repository root and is not installed, so use
-`python -m pytest` rather than a bare `pytest`: the `-m` form puts the working
-directory on `sys.path`, while bare `pytest` fails collection with
-`ModuleNotFoundError: No module named 'attention'`.
+`pythonpath = ["."]` is set in `pyproject.toml`, so a bare `pytest` also works.
 
 ## Quick start
 
@@ -260,10 +271,12 @@ Masks are boolean tensors where `True` means “attend” and `False` means
 | `build_cross_attention_mask(...)` | `(batch, 1, 1, source_length)` |
 
 The `build_*` helpers default to the device of the token tensor, so padding and
-causal parts always agree. The same module holds the attention numerics:
-`apply_mask` writes `-inf` into masked logits, and `softmax_attention` runs a
-numerically stable softmax that maps an all-masked query row to zero weights
-instead of `NaN`, keeping batches with an all-padding example finite.
+causal parts always agree, and return a contiguous tensor on either branch. The
+same module holds the attention numerics: `apply_mask` writes `-inf` into masked
+logits, and `softmax_attention` runs a numerically stable softmax that maps an
+all-masked query row to zero weights instead of `NaN`, keeping batches with an
+all-padding example finite. It also holds `initialize_weights`, the paper's
+Xavier uniform initialization.
 
 ## Repository layout
 
@@ -284,8 +297,11 @@ instead of `NaN`, keeping batches with an all-padding example finite.
 │   ├── test_attention.py    # scaled dot-product and multi-head attention
 │   ├── test_causal.py       # decoder-only model, masking, training, generation
 │   ├── test_embeddings.py   # token embeddings and positional encoding
+│   ├── test_init.py         # Xavier initialization and zeroed biases
 │   ├── test_masks.py        # mask helpers
 │   └── test_transformer.py  # encoder–decoder end-to-end behavior
+├── .github/workflows/     # CI: test matrix on Python 3.10–3.12
+├── pyproject.toml         # packaging and pytest configuration
 ├── ROADMAP.md             # longer-term development plan
 └── requirements.txt
 ```
@@ -297,6 +313,7 @@ instead of `NaN`, keeping batches with an all-padding example finite.
 - [x] Automatic attention masks
 - [x] Batched greedy decoding
 - [x] Component and end-to-end tests
+- [x] Xavier initialization (paper §3.4)
 - [ ] Training loop and example dataset
 - [ ] Tokenizer
 - [ ] KV cache

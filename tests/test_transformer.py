@@ -1,4 +1,5 @@
 """End-to-end tests for the Transformer model."""
+import pytest
 import torch
 import torch.nn.functional as F
 
@@ -118,9 +119,33 @@ def test_generate_rejects_target_longer_than_context():
     model = Transformer(make_config(max_seq_len=4))
     src = torch.randint(1, 100, (1, 3))
 
-    try:
+    with pytest.raises(ValueError, match="max_seq_len"):
         model.generate(src, bos_id=1, max_new_tokens=4)
-    except ValueError as error:
-        assert "max_seq_len" in str(error)
-    else:
-        raise AssertionError("expected generate to reject an oversized target")
+
+
+def test_generate_is_deterministic():
+    model = Transformer(make_config())
+    model.eval()
+    src = torch.randint(1, 100, (2, 5))
+
+    first = model.generate(src, bos_id=1, max_new_tokens=4)
+    second = model.generate(src, bos_id=1, max_new_tokens=4)
+
+    assert torch.equal(first, second)
+
+
+@pytest.mark.parametrize("method", ["encode", "decode", "forward"])
+def test_rejects_wrongly_ranked_inputs(method):
+    """A 3-D tensor must be reported as a shape error, not as an opaque
+    broadcast failure raised from inside the mask helpers."""
+    model = Transformer(make_config())
+    bad = torch.randint(1, 100, (2, 4, 4))
+    good = torch.randint(1, 100, (2, 4))
+    calls = {
+        "encode": lambda: model.encode(bad),
+        "decode": lambda: model.decode(bad, model.encode(good)),
+        "forward": lambda: model(bad, good),
+    }
+
+    with pytest.raises(ValueError, match="must have shape"):
+        calls[method]()

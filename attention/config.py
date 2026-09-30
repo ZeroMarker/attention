@@ -1,7 +1,8 @@
 """Model configuration for the Transformer.
 
 Kept as a single dataclass so every hyperparameter lives in one place and
-can be passed to :class:`attention.model.Transformer`.
+can be passed to :class:`attention.transformer.Transformer` or
+:class:`attention.causal.CausalLM`.
 """
 from __future__ import annotations
 

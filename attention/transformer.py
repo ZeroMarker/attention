@@ -13,7 +13,11 @@ from .config import TransformerConfig
 from .decoder import Decoder, DecoderLayer
 from .embeddings import PositionalEncoding, TokenEmbedding
 from .encoder import Encoder, EncoderLayer
-from .utils import build_cross_attention_mask, build_self_attention_mask
+from .utils import (
+    build_cross_attention_mask,
+    build_self_attention_mask,
+    initialize_weights,
+)
 
 
 class Transformer(nn.Module):
@@ -54,12 +58,16 @@ class Transformer(nn.Module):
 
         self.output_proj = nn.Linear(config.d_model, config.vocab_size, bias=False)
 
+        initialize_weights(self)
+
     def encode(
         self,
         src: torch.Tensor,
         src_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run the encoder over source tokens, returning ``(batch, src_len, d_model)``."""
+        if src.ndim != 2:
+            raise ValueError("src must have shape (batch, src_len)")
         if src_mask is None:
             src_mask = build_self_attention_mask(src, self.config.pad_id, causal=False)
         src_emb = self.token_embedding(src)
@@ -74,6 +82,8 @@ class Transformer(nn.Module):
         mem_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run the decoder over target tokens given encoder ``memory``."""
+        if tgt.ndim != 2:
+            raise ValueError("tgt must have shape (batch, tgt_len)")
         if tgt_mask is None:
             tgt_mask = build_self_attention_mask(tgt, self.config.pad_id, causal=True)
         tgt_emb = self.token_embedding(tgt)
@@ -86,6 +96,12 @@ class Transformer(nn.Module):
         tgt: torch.Tensor,
     ) -> torch.Tensor:
         """Run the full model, returning ``(batch, tgt_len, vocab_size)`` logits."""
+        # Validate before building masks: a wrong rank would otherwise fail
+        # deep inside build_self_attention_mask with an opaque broadcast error.
+        if src.ndim != 2:
+            raise ValueError("src must have shape (batch, src_len)")
+        if tgt.ndim != 2:
+            raise ValueError("tgt must have shape (batch, tgt_len)")
         src_mask = build_self_attention_mask(src, self.config.pad_id, causal=False)
         tgt_mask = build_self_attention_mask(tgt, self.config.pad_id, causal=True)
         mem_mask = build_cross_attention_mask(src, self.config.pad_id)

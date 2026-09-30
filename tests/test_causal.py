@@ -1,4 +1,5 @@
 """Tests for the decoder-only causal language model."""
+import pytest
 import torch
 import torch.nn.functional as F
 
@@ -119,9 +120,23 @@ def test_generate_rejects_sequence_longer_than_context():
     model = CausalLM(make_config(max_seq_len=6))
     prompt = torch.randint(1, 100, (1, 4))
 
-    try:
+    with pytest.raises(ValueError, match="max_seq_len"):
         model.generate(prompt, max_new_tokens=4)
-    except ValueError as error:
-        assert "max_seq_len" in str(error)
-    else:
-        raise AssertionError("expected generate to reject an oversized sequence")
+
+
+def test_generate_is_deterministic():
+    model = CausalLM(make_config())
+    model.eval()
+    prompt = torch.randint(1, 100, (2, 5))
+
+    first = model.generate(prompt, max_new_tokens=4)
+    second = model.generate(prompt, max_new_tokens=4)
+
+    assert torch.equal(first, second)
+
+
+def test_generate_rejects_wrongly_ranked_prompt():
+    model = CausalLM(make_config())
+
+    with pytest.raises(ValueError, match="must have shape"):
+        model.generate(torch.randint(1, 100, (2, 4, 4)), max_new_tokens=2)

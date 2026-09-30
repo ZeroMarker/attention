@@ -1,6 +1,7 @@
 """Tests for scaled dot-product and multi-head attention."""
+import math
+
 import torch
-import torch.nn.functional as F
 
 from attention.attention import MultiHeadAttention, scaled_dot_product_attention
 
@@ -62,13 +63,55 @@ def test_multihead_shapes_and_dtype():
     assert out.dtype == x.dtype
 
 
-def test_multihead_self_attention_matches_parameters():
-    # A single-head, single-layer multi-head attention is a trainable projection;
-    # verify it produces the expected attention-weight shape when given a mask.
-    mha = MultiHeadAttention(8, 1)
-    x = torch.randn(1, 5, 8)
-    mask = torch.tril(torch.ones(1, 5, 5, dtype=torch.bool))
-    _, weights = mha(x, mask=mask)
-    assert weights.shape == (1, 1, 5, 5)
-    # causal: position 0 can only attend to position 0
-    assert torch.allclose(weights[0, 0, 0], F.softmax(torch.tensor([0.0, -1e9, -1e9, -1e9, -1e9]), dim=-1), atol=1e-5)
+def test_single_head_with_identity_projections_matches_reference_attention():
+    """One head with identity projections must equal ``softmax(QKᵀ/√d)V`` computed
+    independently here, which pins the scaling, the softmax and both matmuls."""
+    d_model, seq = 8, 5
+    mha = MultiHeadAttention(d_model, n_head=1, dropout=0.0)
+    torch.manual_seed(0)
+    with torch.no_grad():
+        for lin in (mha.w_q, mha.w_k, mha.w_v, mha.w_o):
+            lin.weight.copy_(torch.eye(d_model))
+            lin.bias.zero_()
+
+    x = torch.randn(1, seq, d_model)
+    out, weights = mha(x)
+
+    expected_weights = torch.softmax(
+        x @ x.transpose(-2, -1) / math.sqrt(d_model), dim=-1
+    )
+    expected_out = expected_weights @ x
+
+    assert torch.allclose(weights, expected_weights, atol=1e-6)
+    assert torch.allclose(out, expected_out, atol=1e-6)
+
+
+def test_heads_run_in_independent_subspaces_and_concatenate_back():
+    """With block-diagonal projections each head sees only its own ``d_k`` slice of
+    the model, so head ``h`` must equal standalone attention over that slice and
+    the head outputs must reappear in the matching output slices."""
+    d_model, n_head, seq, scale = 8, 2, 5, 1.5
+    d_k = d_model // n_head
+    mha = MultiHeadAttention(d_model, n_head=n_head, dropout=0.0)
+    torch.manual_seed(0)
+
+    block = torch.zeros(d_model, d_model)
+    for h in range(n_head):
+        block[h * d_k : (h + 1) * d_k, h * d_k : (h + 1) * d_k] = torch.eye(d_k) * scale
+    with torch.no_grad():
+        for lin in (mha.w_q, mha.w_k, mha.w_v):
+            lin.weight.copy_(block)
+            lin.bias.zero_()
+        mha.w_o.weight.copy_(torch.eye(d_model))  # identity merges the heads
+        mha.w_o.bias.zero_()
+
+    x = torch.randn(1, seq, d_model)
+    out, weights = mha(x)
+
+    for h in range(n_head):
+        sl = slice(h * d_k, (h + 1) * d_k)
+        q = x[..., sl] * scale
+        expected_weights = torch.softmax(q @ q.transpose(-2, -1) / math.sqrt(d_k), dim=-1)
+        expected_out = expected_weights @ (x[..., sl] * scale)
+        assert torch.allclose(weights[0, h], expected_weights[0], atol=1e-5), h
+        assert torch.allclose(out[0, :, sl], expected_out[0], atol=1e-5), h

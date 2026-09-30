@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "attention"
+version = "0.1.0"
+description = "A readable, from-scratch PyTorch implementation of the Transformer"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { file = "LICENSE" }
+dependencies = ["torch>=2.0"]
+
+[project.optional-dependencies]
+dev = ["pytest>=7.0"]
+
+[tool.setuptools]
+packages = ["attention"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# Make a bare `pytest` work from the repository root. Only `python -m pytest`
+# adds the working directory to sys.path, so without this the package is not
+# importable and collection fails with ModuleNotFoundError.
+pythonpath = ["."]
