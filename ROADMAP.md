@@ -4,13 +4,13 @@ A phased plan for turning the current Transformer package (`./attention`) into
 a trained and deployed LLM. Each phase lists concrete milestones, the repo work
 it implies, and an exit criterion.
 
-> Current state: **MVP + §1.1 done** — a from-scratch encoder–decoder
+> Current state: **MVP + §1.1 + §1.3 done** — a from-scratch encoder–decoder
 > Transformer plus a decoder-only causal LM (`attention.CausalLM`) with
-> correct forward pass, masks, greedy decoding, and unit tests. The Phase 1
-> exit criterion has been met once by hand; see [Notes on §1.1](#notes-on-11).
-> No tokenizer, training loop, KV cache, optimized inference engine, or
-> serving. Apart from the encoder–decoder MVP's greedy decoding (§4.1), no
-> milestone below §1.1 is implemented.
+> correct forward pass, masks, greedy decoding, a KV cache, and unit tests.
+> The Phase 1 exit criterion has been met once by hand; see
+> [Notes on §1.1](#notes-on-11). No tokenizer, training loop, optimized
+> inference engine, or serving. Apart from the encoder–decoder MVP's greedy
+> decoding (§4.1), no milestone below §1.3 is implemented.
 
 ---
 
@@ -43,7 +43,7 @@ Goal: a scaffold that *trains stably* and generates text.
 |---|---|---|---|
 | 1.1 ✅ | Causal LM wrapper | `attention/causal.py`: decoder-only stack (reuses the post-norm encoder block — a decoder-only block *is* self-attention + FFN, with causality carried entirely by the mask, so both paths share one implementation), causal mask on every self-attention layer, `forward(tokens) -> logits (B, S, V)`; `generate(prompt, eos_id, max_new_tokens)` mirrors the encoder-decoder greedy API | Done — see [Notes on §1.1](#notes-on-11) |
 | 1.2 | Modern building blocks | Replace `LayerNorm`→`RMSNorm`; sinusoidal→**RoPE**; FFN→**SwiGLU**; add **GQA** (grouped-query attention) | Perplexity at least as good as LN/sinusoidal baseline at same budget |
-| 1.3 | KV cache | Cache K/V per layer across decode steps; `generate()` streams one token at a time | Cache hits; memory ~ `2 × n_layers × n_kv_head × seq × d_k` per batch |
+| 1.3 ✅ | KV cache | Cache K/V per layer across decode steps; `generate()` streams one token at a time | Done — see [Notes on §1.3](#notes-on-13) |
 | 1.4 | Tokenizer | Train a **BPE** tokenizer (vocab 32k–64k, add `<pad/unk/bos/eos>`); tokenize encode/trim/mask | Round-trip `decode(encode(x)) == x` on held-out text |
 | 1.5 | Weight tying | Share input embedding and output head (`tie_word_embeddings`) | Params drop by `vocab × d_model`; quality unchanged |
 | 1.6 | Config scaling | `attention/config.py`: add `rms_norm`, `rope`, `gqa(kv_heads)`, `context_len`, `tie_embeddings` | Config variants for micro (smoke) / small (e.g. 125M) / base |
@@ -85,9 +85,52 @@ recipe above; there is no committed script.
 
 ### Notes on §1.3
 
-`tests/test_causal.py::test_appended_padding_keys_do_not_change_prefix_logits`
-already pins the invariant a cache has to preserve: appending padding keys
-must not change prefix logits. Keep it green when swapping in cached decode.
+**Where it lives.** `MultiHeadAttention.forward` takes `past_kv`/`use_cache` and
+returns `(output, weights, present)`; `EncoderLayer` and `Encoder` thread a
+per-layer list through. `CausalLM.forward_cached(tokens, past_key_values)` is
+the incremental entry point, and `generate(use_cache=True)` (the default)
+prefills the prompt once and then advances the cache by one position per step.
+`CausalLM.forward` is unchanged and still returns logits alone, so the training
+path and the documented `model(tokens)` API are untouched.
+
+`use_cache=False` keeps the old full-prefix recomputation. It is not dead code:
+it is the reference the cache is tested against.
+
+**Two details that are easy to get wrong, and are pinned by tests.**
+
+1. *Absolute positions.* A cached step feeds one new position, so
+   `PositionalEncoding` takes an `offset` and must place that token at its true
+   absolute position rather than at zero. Dropping the offset leaves generation
+   numerically wrong while every shape check still passes.
+2. *Padding in the prefix.* The cache stores K/V, not which keys were padding,
+   so `forward_cached` takes the **full** sequence and lets
+   `build_cached_self_attention_mask` exclude padded keys — including padding
+   appended after an item emitted EOS.
+
+**Verification.** Cached and uncached generation are asserted to produce
+identical tokens (`test_generate_with_and_without_cache_agree`, with a separate
+case for the EOS/pad path), and cached per-step logits are asserted to match a
+single full forward to `1e-5`, with and without padding. These tests were
+mutation-checked: removing the position offset, replacing the cache
+concatenation, dropping the causal constraint, and ignoring prefix padding each
+make them fail.
+
+**Measured effect** (CPU, 1 thread, greedy, 64 new tokens):
+
+| model | prompt | no cache | cache | speedup |
+|---|---|---:|---:|---:|
+| d_model=128, 4 layers (1.3M) | 64 | 1354 ms | 175 ms | 7.8× |
+| d_model=128, 4 layers (1.3M) | 256 | 2961 ms | 209 ms | 14.2× |
+| d_model=256, 6 layers (5.8M) | 64 | 2630 ms | 350 ms | 7.5× |
+| d_model=256, 6 layers (5.8M) | 256 | 6321 ms | 434 ms | 14.6× |
+
+The speedup grows with prompt length because decoding drops from O(T·S²) to
+O(T·S).
+
+**Not covered.** The encoder–decoder path (`Transformer.generate`) still
+recomputes the full target prefix each step; `DecoderLayer` was left
+cache-free so the untested code stays minimal. Applying the same mechanism to
+cross-attention needs a separate decision about caching encoder output.
 
 ---
 
@@ -133,7 +176,7 @@ Goal: a safe, efficient serving stack.
 
 | # | Milestone | Details | Done when |
 |---|---|---|---|
-| 4.1 | Generation | Greedy decoding is complete for **both** families — `Transformer.generate(src, bos_id, ...)` and `CausalLM.generate(prompt, ...)`, sharing the early-stop/EOS-mode contract. Still to add: sampling (temperature, top-k, top-p, min-p), seeded generation, and streaming. | Deterministic seeded output; stable streaming |
+| 4.1 | Generation | Greedy decoding is complete for **both** families — `Transformer.generate(src, bos_id, ...)` and `CausalLM.generate(prompt, ...)`, sharing the early-stop/EOS-mode contract, and `CausalLM` decodes through a KV cache (§1.3). Still to add: sampling (temperature, top-k, top-p, min-p), seeded generation, and streaming. | Deterministic seeded output; stable streaming |
 | 4.2 | Serving engine | **vLLM** (PagedAttention, continuous batching) or TGI/TensorRT-LLM; OpenAI-compatible HTTP API | Throughput/latency benchmarks (tokens/s, TTFT, TBT) |
 | 4.3 | Quantization | int8 / int4 (GPTQ, AWQ, bitsandbytes), FP8; KV-cache quantization | Quality drop measured on eval suite; memory reduced |
 | 4.4 | Hardware | Single → multi-GPU; tensor parallel for >7B | Cost/latency/throughput tradeoff documented |

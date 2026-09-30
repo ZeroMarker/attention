@@ -51,6 +51,12 @@ class MultiHeadAttention(nn.Module):
     The input is linearly projected into ``n_head`` separate query/key/value
     spaces, attention runs per head, and the concatenated heads are projected
     back to ``d_model``.
+
+    Passing ``past_kv`` together with ``use_cache`` reuses the key/value states
+    computed by earlier steps, so incremental decoding only projects the new
+    position instead of re-running the whole prefix. The cached tensors are
+    returned un-projected-by-``w_o``: they are the per-head ``k``/``v`` used for
+    attention, shaped ``(batch, n_head, seq, d_k)``.
     """
 
     def __init__(self, d_model: int, n_head: int, dropout: float = 0.1) -> None:
@@ -81,18 +87,27 @@ class MultiHeadAttention(nn.Module):
         key: torch.Tensor | None = None,
         value: torch.Tensor | None = None,
         mask: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        past_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+        use_cache: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
         """Run multi-head attention.
 
         Args:
             query: ``(batch, seq_q, d_model)``.
             key/value: default to ``query`` for self-attention.
             mask: optional boolean mask, broadcastable over ``(seq_q, seq_k)``.
+            past_kv: optional ``(k, v)`` from a previous step, each
+                ``(batch, n_head, past_len, d_k)``. Concatenated onto the newly
+                projected keys and values so each step attends over the whole
+                prefix without recomputing it. Self-attention only; cross
+                attention has nothing to reuse.
+            use_cache: return the concatenated ``(k, v)`` for the next step.
 
         Returns:
-            ``(output, attention_weights)`` where ``output`` is
-            ``(batch, seq_q, d_model)`` and ``attention_weights`` is
-            ``(batch, n_head, seq_q, seq_k)``.
+            ``(output, attention_weights, present)`` where ``output`` is
+            ``(batch, seq_q, d_model)``, ``attention_weights`` is
+            ``(batch, n_head, seq_q, seq_k)``, and ``present`` is the updated
+            ``(k, v)`` when ``use_cache`` is True and ``None`` otherwise.
         """
         if key is None:
             key = query
@@ -103,7 +118,14 @@ class MultiHeadAttention(nn.Module):
         k = self._project_heads(self.w_k(key))
         v = self._project_heads(self.w_v(value))
 
+        if past_kv is not None:
+            past_k, past_v = past_kv
+            k = torch.cat((past_k, k), dim=-2)
+            v = torch.cat((past_v, v), dim=-2)
+
         attended, weights = scaled_dot_product_attention(q, k, v, mask, self.dropout)
+
+        present = (k, v) if use_cache else None
 
         batch, _, seq, _ = attended.size()
         attended = (
@@ -111,4 +133,4 @@ class MultiHeadAttention(nn.Module):
             .contiguous()
             .view(batch, seq, self.d_model)
         )
-        return self.w_o(attended), weights
+        return self.w_o(attended), weights, present

@@ -48,10 +48,23 @@ class PositionalEncoding(nn.Module):
 
         self.register_buffer("pe", pe, persistent=False)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Add positional encoding to ``x`` of shape ``(batch, seq, d_model)``."""
+    def forward(self, x: torch.Tensor, offset: int = 0) -> torch.Tensor:
+        """Add positional encoding to ``x`` of shape ``(batch, seq, d_model)``.
+
+        Args:
+            x: the positions to encode.
+            offset: absolute index of ``x[:, 0]`` within the full sequence.
+                Incremental decoding feeds one new position at a time and must
+                place it at its true absolute position, not at zero.
+        """
         seq_len = x.size(1)
-        if seq_len > self.pe.size(1):
-            raise ValueError(f"sequence length {seq_len} exceeds max_len {self.pe.size(1)}")
-        x = x + self.pe[:, :seq_len].to(x.device)
+        if offset < 0:
+            raise ValueError(f"offset must be non-negative, got {offset}")
+        end = offset + seq_len
+        if end > self.pe.size(1):
+            raise ValueError(
+                f"sequence length {end} (offset {offset} + {seq_len}) "
+                f"exceeds max_len {self.pe.size(1)}"
+            )
+        x = x + self.pe[:, offset:end].to(x.device)
         return self.dropout(x)

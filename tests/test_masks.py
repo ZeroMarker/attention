@@ -1,7 +1,9 @@
 """Tests for attention-mask helpers."""
+import pytest
 import torch
 
 from attention.utils import (
+    build_cached_self_attention_mask,
     build_cross_attention_mask,
     build_self_attention_mask,
     make_causal_mask,
@@ -47,3 +49,46 @@ def test_cross_attention_mask_masks_padding():
     assert m.shape == (1, 1, 1, 4)
     assert m[0, 0, 0, 0] and m[0, 0, 0, 1]
     assert not m[0, 0, 0, 2] and not m[0, 0, 0, 3]
+
+
+def test_cached_mask_is_one_query_row_over_all_keys():
+    tokens = torch.tensor([[1, 2, 3, 4]])
+    m = build_cached_self_attention_mask(tokens, 0, past_len=3)
+    # one new position, four keys in total
+    assert m.shape == (1, 1, 1, 4)
+    assert m[0, 0, 0].tolist() == [True, True, True, True]
+
+
+def test_cached_mask_excludes_future_and_padding_keys():
+    # 4 tokens with 2 cached leaves 2 new query rows (absolute positions 2 and 3)
+    tokens = torch.tensor([[1, 2, 3, 4]])
+    m = build_cached_self_attention_mask(tokens, 0, past_len=2)
+    assert m.shape == (1, 1, 2, 4)
+    # row 0 is position 2, so key 3 is still in the future
+    assert m[0, 0, 0].tolist() == [True, True, True, False]
+    # row 1 is position 3 and may attend to every key
+    assert m[0, 0, 1].tolist() == [True, True, True, True]
+
+    padded = torch.tensor([[1, 2, 0, 4]])
+    m = build_cached_self_attention_mask(padded, 0, past_len=2)
+    # key 2 is padding and stays masked for every query, past or present
+    assert m[0, 0, 0].tolist() == [True, True, False, False]
+    assert m[0, 0, 1].tolist() == [True, True, False, True]
+
+
+def test_cached_mask_matches_the_square_mask_row_by_row():
+    """The cached mask must equal the last rows of the square causal mask."""
+    tokens = torch.tensor([[1, 2, 0, 4, 5]])
+    square = build_self_attention_mask(tokens, 0, causal=True)
+    for past_len in range(tokens.size(1)):
+        cached = build_cached_self_attention_mask(tokens, 0, past_len=past_len)
+        expected = square[:, :, -tokens.size(1) + past_len :, :]
+        assert torch.equal(cached, expected), past_len
+
+
+def test_cached_mask_rejects_bad_lengths():
+    tokens = torch.tensor([[1, 2, 3]])
+    with pytest.raises(ValueError, match="at least one new token"):
+        build_cached_self_attention_mask(tokens, 0, past_len=3)
+    with pytest.raises(ValueError, match="non-negative"):
+        build_cached_self_attention_mask(tokens, 0, past_len=-1)

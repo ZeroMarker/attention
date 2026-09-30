@@ -6,8 +6,8 @@ A readable, from-scratch PyTorch implementation of the Transformer from
 decoder-only causal language model that the modern LLM path is built on.
 
 > **Status: MVP.** Both model families run training forward passes and batched
-> greedy decoding. There is no training loop, tokenizer, or sampling
-> yet; see [ROADMAP.md](ROADMAP.md).
+> greedy decoding, and `CausalLM` decodes through a KV cache. There is no
+> training loop, tokenizer, or sampling yet; see [ROADMAP.md](ROADMAP.md).
 
 ## Model families
 
@@ -32,9 +32,10 @@ near-identical layer class that would have to be kept in sync.
 - Automatic source-padding, target-padding, causal, and cross-attention masks
 - Batched greedy generation with optional EOS early stopping
 - Decoder-only causal language model with greedy continuation
+- KV cache: per-layer K/V reuse, so decoding advances one position per step
 - Xavier uniform initialization (paper §3.4)
 - Tests for components, masking, end-to-end shape behavior, training,
-  generation, and initialization
+  generation, initialization, and cache equivalence
 
 The implementation intentionally uses explicit PyTorch tensor operations
 instead of `torch.nn.Transformer`, making the model useful as a compact
@@ -78,7 +79,8 @@ Two consequences worth knowing:
   enforces causality, and the model has no source sequence at all — so
   `generate()` takes a prompt instead of a `src`.
 - Positions are still absolute sinusoids. RoPE, RMSNorm, SwiGLU, and GQA are
-  §1.2 of the roadmap.
+  §1.2 of the roadmap. The KV cache (§1.3) is implemented — see
+  [KV cache](#kv-cache).
 
 ## Installation
 
@@ -235,6 +237,48 @@ emits `eos_id`, `pad_id` filler for finished items, no gradient tracking, and
 the previous train/eval mode restored afterward. It requires
 `prompt_len + max_new_tokens <= config.max_seq_len`.
 
+## KV cache
+
+`generate` decodes through a per-layer K/V cache by default. The prompt goes
+through the model once (the *prefill*); every later step projects only the new
+token and appends to the cache, so decoding costs O(T·S) instead of O(T·S²):
+
+```python
+model.eval()
+generated = model.generate(prompt, max_new_tokens=64)             # cached
+same      = model.generate(prompt, max_new_tokens=64, use_cache=False)  # reference
+assert torch.equal(generated, same)
+```
+
+`use_cache=False` keeps the full-prefix recomputation. It is a pure
+optimization — both paths return identical tokens, which the test suite
+asserts, including on the EOS/pad path.
+
+For manual incremental decoding, `forward_cached` returns the cache to feed
+back into the next call:
+
+```python
+logits, past = model.forward_cached(prompt)          # prefill, all positions
+logits, past = model.forward_cached(sequence, past)  # later positions only
+next_token = logits[:, -1].argmax(dim=-1)
+```
+
+Two things are easy to get wrong, and both are pinned by tests:
+
+- **Absolute positions.** A cached step feeds one new position, so
+  `PositionalEncoding` takes an `offset` and must place that token at its true
+  absolute position rather than at zero.
+- **Padding in the prefix.** The cache stores K/V, not which keys were padding,
+  so `forward_cached` takes the **full** sequence and lets
+  `build_cached_self_attention_mask` exclude padded keys — including padding
+  appended after an item emitted EOS.
+
+`CausalLM.forward` is unchanged and still returns logits alone, so the training
+path and `model(tokens)` are untouched.
+
+The encoder–decoder `Transformer.generate` still recomputes the full target
+prefix each step; see [Notes on §1.3](ROADMAP.md#notes-on-13).
+
 ## Configuration
 
 `TransformerConfig` is an immutable dataclass with the following defaults:
@@ -314,9 +358,9 @@ Xavier uniform initialization.
 - [x] Batched greedy decoding
 - [x] Component and end-to-end tests
 - [x] Xavier initialization (paper §3.4)
+- [x] KV cache for incremental decoding
 - [ ] Training loop and example dataset
 - [ ] Tokenizer
-- [ ] KV cache
 - [ ] Sampling and beam-search decoding
 
 See [ROADMAP.md](ROADMAP.md) for the full model-development, training,

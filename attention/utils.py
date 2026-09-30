@@ -59,6 +59,41 @@ def build_cross_attention_mask(
     return pad.unsqueeze(1).unsqueeze(2).to(device)  # (batch, 1, 1, src_len)
 
 
+def build_cached_self_attention_mask(
+    tokens: torch.Tensor,
+    pad_id: int,
+    past_len: int,
+    device: torch.device | None = None,
+) -> torch.Tensor:
+    """Build the mask for one cached decoding step.
+
+    With a KV cache the query is a single new position while the keys span
+    ``past_len`` cached positions plus the new ones, so the returned mask is
+    ``(batch, 1, 1, past_len + new_len)`` rather than square. Causality still
+    holds because the new positions are the last ones: taking the last rows of
+    the lower-triangular mask gives exactly "attend to everything up to and
+    including the current position".
+
+    Args:
+        tokens: ``(batch, past_len + new_len)`` — the full sequence so far,
+            including cached positions, so that padding introduced in the
+            prefix is still excluded.
+        pad_id: Token ID treated as padding.
+        past_len: Number of positions already in the cache.
+    """
+    seq_k = tokens.size(-1)
+    new_len = seq_k - past_len
+    if new_len < 1:
+        raise ValueError(
+            f"expected at least one new token, got {new_len} for past_len={past_len}"
+        )
+    if past_len < 0:
+        raise ValueError(f"past_len must be non-negative, got {past_len}")
+    key_mask = make_padding_mask(tokens, pad_id).unsqueeze(1).unsqueeze(2)
+    causal = make_causal_mask(seq_k, device)[-new_len:]
+    return key_mask & causal.unsqueeze(0).unsqueeze(0)
+
+
 def apply_mask(scores: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
     """Set masked-out logits to ``-inf`` while leaving valid ones untouched."""
     if mask is None:

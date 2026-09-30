@@ -72,7 +72,7 @@ class Transformer(nn.Module):
             src_mask = build_self_attention_mask(src, self.config.pad_id, causal=False)
         src_emb = self.token_embedding(src)
         src_emb = self.positional_encoding(src_emb)
-        return self.encoder(src_emb, src_mask)
+        return self.encoder(src_emb, src_mask)[0]
 
     def decode(
         self,
