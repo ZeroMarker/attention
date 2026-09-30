@@ -54,6 +54,17 @@ is not on the LLM path.
 
 ### Notes on §1.1
 
+> **Provenance of the numbers below.** Both loss traces in this section were
+> recorded under PyTorch's default Kaiming-uniform initialization, *before* the
+> paper's Xavier uniform was adopted (see the Architecture section of the
+> [README](README.md#architecture)). The runs were ad-hoc and the scripts were
+> not committed, so the batch schedules are not specified and the figures cannot
+> be reproduced from the current tree. They are kept as a historical record of
+> the runs that motivated the choices below. The qualitative conclusions still
+> hold on the current tree: the copy task converges far more slowly than the
+> successor task, and `test_training_step_reduces_loss_on_successor_task`
+> passes.
+
 **Deviation from the plan: the acceptance task is a *successor* task, not a
 copy task.** The original criterion was "loss decreases on a toy copy task".
 A copy task at this scale did not converge fast enough to make a stable
@@ -80,8 +91,9 @@ max_seq_len=64, dropout=0` — **800,512 parameters** — under `AdamW` at
 Greedy continuation of the prompt `the quick` returned
 `quick brown fox jumps over the lazy dog. the `. The corpus is tiny and
 repetitive, so this run shows the objective optimizes and greedy decoding
-emits coherent text — not that the model generalizes. Reproduce it with the
-recipe above; there is no committed script.
+emits coherent text — not that the model generalizes. The parameter count is
+unaffected by the later switch to Xavier initialization; the loss trace is
+not, so re-run it rather than quoting these numbers as current.
 
 ### Notes on §1.3
 

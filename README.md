@@ -85,7 +85,7 @@ Two consequences worth knowing:
 ## Installation
 
 Python 3.10 or newer is required. The suite is verified on CPython 3.12.3 with
-PyTorch 2.13.0 (CPU).
+PyTorch 2.13.0 (CPU), and CI runs it on Python 3.10, 3.11, and 3.12.
 
 ```bash
 git clone https://github.com/ZeroMarker/attention.git
@@ -190,9 +190,10 @@ generated = model.generate(
   mode afterward; and
 - requires `max_new_tokens + 1 <= config.max_seq_len`.
 
-Generation currently recomputes decoder attention over the full generated
-prefix at each step. A KV cache and alternative decoding strategies are
-planned.
+For the encoder–decoder model, generation recomputes decoder attention over the
+full generated prefix at each step. The decoder-only `CausalLM` decodes through
+a KV cache instead — see [KV cache](#kv-cache). Alternative decoding
+strategies are planned for both.
 
 ## Decoder-only causal LM
 
@@ -310,9 +311,15 @@ Masks are boolean tensors where `True` means “attend” and `False` means
 | Helper | Shape |
 |---|---|
 | `make_padding_mask(tokens, pad_id)` | `(batch, sequence)` |
-| `make_causal_mask(sequence_length)` | `(sequence, sequence)` |
+| `make_causal_mask(seq_len)` | `(sequence, sequence)` |
 | `build_self_attention_mask(...)` | `(batch, 1, query, key)` |
+| `build_cached_self_attention_mask(...)` | `(batch, 1, new, past + new)` |
 | `build_cross_attention_mask(...)` | `(batch, 1, 1, source_length)` |
+
+`build_cached_self_attention_mask` is the one cached decoding steps use: the
+query is the new position while the keys span the cached prefix, so the mask is
+one row deep rather than square. Causality still holds because the new positions
+are the last ones.
 
 The `build_*` helpers default to the device of the token tensor, so padding and
 causal parts always agree, and return a contiguous tensor on either branch. The
@@ -328,18 +335,18 @@ Xavier uniform initialization.
 .
 ├── attention/
 │   ├── __init__.py        # public exports
-│   ├── attention.py       # scaled dot-product and multi-head attention
-│   ├── causal.py          # decoder-only CausalLM
+│   ├── attention.py       # scaled dot-product / multi-head attention, KV cache
+│   ├── causal.py          # decoder-only CausalLM and cached generation
 │   ├── config.py          # TransformerConfig
 │   ├── decoder.py         # decoder layer and stack
-│   ├── embeddings.py      # token and positional embeddings
+│   ├── embeddings.py      # token embedding and positional encoding
 │   ├── encoder.py         # self-attention + FFN block and stack (both families)
 │   ├── feedforward.py     # position-wise feed-forward network
 │   ├── transformer.py     # encoder–decoder model and greedy generation
-│   └── utils.py           # attention-mask helpers and numerics
+│   └── utils.py           # mask helpers, attention numerics, initialization
 ├── tests/
 │   ├── test_attention.py    # scaled dot-product and multi-head attention
-│   ├── test_causal.py       # decoder-only model, masking, training, generation
+│   ├── test_causal.py       # decoder-only model, masking, training, cache
 │   ├── test_embeddings.py   # token embeddings and positional encoding
 │   ├── test_init.py         # Xavier initialization and zeroed biases
 │   ├── test_masks.py        # mask helpers
