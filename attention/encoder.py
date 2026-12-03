@@ -13,11 +13,15 @@ import torch.nn as nn
 
 from .attention import MultiHeadAttention
 from .feedforward import PositionwiseFeedForward
+from .norm import make_norm
 
 
 class EncoderLayer(nn.Module):
-    """One encoder layer: self-attention + feed-forward, each wrapped in
-    ``LayerNorm(x + Sublayer(x))`` (post-norm).
+    """One encoder / decoder-only block: self-attention + feed-forward.
+
+    Defaults to the paper's post-norm layout ``norm(x + Sublayer(x))``.
+    Setting ``pre_norm=True`` switches to the modern pre-norm layout
+    ``x + Sublayer(norm(x))``, which pairs with ``norm_type="rmsnorm"``.
 
     Shared by both model families. :meth:`forward` returns
     ``(output, present)``, where ``present`` is the layer's KV cache and is
@@ -31,12 +35,23 @@ class EncoderLayer(nn.Module):
         d_ff: int,
         dropout: float = 0.1,
         activation: str = "relu",
+        norm_type: str = "layernorm",
+        pre_norm: bool = False,
+        n_kv_head: int | None = None,
+        use_flash_attn: bool = False,
     ) -> None:
         super().__init__()
-        self.self_attn = MultiHeadAttention(d_model, n_head, dropout)
+        self.pre_norm = pre_norm
+        self.self_attn = MultiHeadAttention(
+            d_model,
+            n_head,
+            dropout,
+            n_kv_head=n_kv_head,
+            use_flash_attn=use_flash_attn,
+        )
         self.ffn = PositionwiseFeedForward(d_model, d_ff, dropout, activation)
-        self.norm1 = nn.LayerNorm(d_model)
-        self.norm2 = nn.LayerNorm(d_model)
+        self.norm1 = make_norm(norm_type, d_model)
+        self.norm2 = make_norm(norm_type, d_model)
         self.dropout = nn.Dropout(dropout)
 
     def forward(
@@ -45,8 +60,9 @@ class EncoderLayer(nn.Module):
         mask: torch.Tensor | None = None,
         past_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
         use_cache: bool = False,
+        rope_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
-        """Run one post-norm block.
+        """Run one Transformer block.
 
         Args:
             x: ``(batch, seq_q, d_model)`` — the new positions only when
@@ -54,11 +70,23 @@ class EncoderLayer(nn.Module):
             mask: boolean mask broadcastable over ``(seq_q, seq_k)``.
             past_kv: cached ``(k, v)`` for this layer from the previous step.
             use_cache: return the updated ``(k, v)``.
+            rope_cos_sin: optional ``(cos, sin)`` tables for RoPE.
 
         Returns:
             ``(output, present)``; ``present`` is ``None`` unless ``use_cache``.
         """
-        attended, _, present = self.self_attn(x, x, x, mask, past_kv, use_cache)
+        if self.pre_norm:
+            h = self.norm1(x)
+            attended, _, present = self.self_attn(
+                h, h, h, mask, past_kv, use_cache, rope_cos_sin=rope_cos_sin
+            )
+            x = x + self.dropout(attended)
+            x = x + self.dropout(self.ffn(self.norm2(x)))
+            return x, present
+
+        attended, _, present = self.self_attn(
+            x, x, x, mask, past_kv, use_cache, rope_cos_sin=rope_cos_sin
+        )
         x = self.norm1(x + self.dropout(attended))
         x = self.norm2(x + self.dropout(self.ffn(x)))
         return x, present
@@ -81,6 +109,7 @@ class Encoder(nn.Module):
         mask: torch.Tensor | None = None,
         past_key_values: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
         use_cache: bool = False,
+        rope_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, list[tuple[torch.Tensor, torch.Tensor]] | None]:
         """Run the stack, optionally threading per-layer KV caches.
 
@@ -96,7 +125,7 @@ class Encoder(nn.Module):
         presents: list[tuple[torch.Tensor, torch.Tensor]] | None = [] if use_cache else None
         for index, layer in enumerate(self.layers):
             past_kv = past_key_values[index] if past_key_values is not None else None
-            x, present = layer(x, mask, past_kv, use_cache)
+            x, present = layer(x, mask, past_kv, use_cache, rope_cos_sin=rope_cos_sin)
             if presents is not None:
                 presents.append(present)
         return x, presents

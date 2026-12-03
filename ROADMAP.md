@@ -4,13 +4,12 @@ A phased plan for turning the current Transformer package (`./attention`) into
 a trained and deployed LLM. Each phase lists concrete milestones, the repo work
 it implies, and an exit criterion.
 
-> Current state: **MVP + §1.1 + §1.3 done** — a from-scratch encoder–decoder
-> Transformer plus a decoder-only causal LM (`attention.CausalLM`) with
-> correct forward pass, masks, greedy decoding, a KV cache, and unit tests.
-> The Phase 1 exit criterion has been met once by hand; see
-> [Notes on §1.1](#notes-on-11). No tokenizer, training loop, optimized
-> inference engine, or serving. Apart from the encoder–decoder MVP's greedy
-> decoding (§4.1), no milestone below §1.3 is implemented.
+> Current state: **Phase 1 (§1.1–§1.6) + §2.3–§2.4 minimal loop done** —
+> encoder–decoder Transformer plus decoder-only `CausalLM` with modern blocks
+> (Pre-RMSNorm, RoPE, SwiGLU, GQA, weight tying, config presets), KV cache,
+> a from-scratch byte-level BPE tokenizer, and a minimal `train.py` loop
+> (decoupled AdamW, cosine LR + warmup, grad clip/accum, CUDA AMP, checkpoint
+> resume). Sampling, distributed training, evaluation suites, and serving remain.
 
 ---
 
@@ -42,11 +41,11 @@ Goal: a scaffold that *trains stably* and generates text.
 | # | Milestone | Details | Done when |
 |---|---|---|---|
 | 1.1 ✅ | Causal LM wrapper | `attention/causal.py`: decoder-only stack (reuses the post-norm encoder block — a decoder-only block *is* self-attention + FFN, with causality carried entirely by the mask, so both paths share one implementation), causal mask on every self-attention layer, `forward(tokens) -> logits (B, S, V)`; `generate(prompt, eos_id, max_new_tokens)` mirrors the encoder-decoder greedy API | Done — see [Notes on §1.1](#notes-on-11) |
-| 1.2 | Modern building blocks | Replace `LayerNorm`→`RMSNorm`; sinusoidal→**RoPE**; FFN→**SwiGLU**; add **GQA** (grouped-query attention) | Perplexity at least as good as LN/sinusoidal baseline at same budget |
+| 1.2 ✅ | Modern building blocks | `RMSNorm`, **RoPE**, **SwiGLU**, **GQA** (`n_kv_head`), and `pre_norm` + `final_norm` (all opt-in via `TransformerConfig`) | Implemented with unit & cache-equivalence tests (`tests/test_modern.py`) |
 | 1.3 ✅ | KV cache | Cache K/V per layer across decode steps; `generate()` streams one token at a time | Done — see [Notes on §1.3](#notes-on-13) |
-| 1.4 | Tokenizer | Train a **BPE** tokenizer (vocab 32k–64k, add `<pad/unk/bos/eos>`); tokenize encode/trim/mask | Round-trip `decode(encode(x)) == x` on held-out text |
-| 1.5 | Weight tying | Share input embedding and output head (`tie_word_embeddings`) | Params drop by `vocab × d_model`; quality unchanged |
-| 1.6 | Config scaling | `attention/config.py`: add `rms_norm`, `rope`, `gqa(kv_heads)`, `context_len`, `tie_embeddings` | Config variants for micro (smoke) / small (e.g. 125M) / base |
+| 1.4 ✅ | Tokenizer | From-scratch byte-level BPE tokenizer (`attention/tokenizer.py`, `ByteBPETokenizer`) with `<pad>/<bos>/<eos>` and JSON save/load | Round-trip `decode(encode(x)) == x` verified on Unicode text |
+| 1.5 ✅ | Weight tying | Share input embedding and output head (`tie_word_embeddings=True`) | Params drop by `vocab × d_model`; verified in `tests/test_modern.py` |
+| 1.6 ✅ | Config scaling | `attention/config.py`: `norm_type`, `pre_norm`, `pos_encoding`, `rope_theta`, `n_kv_head`, `tie_word_embeddings`, plus `.micro()` / `.small()` presets | Presets and validation covered by tests |
 
 Exit criterion: a micro causal LM trains on a small corpus and yields
 decreasing loss + fluent-ish samples. Encoder–decoder code stays usable but
@@ -154,8 +153,8 @@ Goal: train at scale with a reproducible, observable pipeline.
 |---|---|---|---|
 | 2.1 | Objective | Teacher-forced next-token prediction; `CrossEntropyLoss(ignore_index=pad)`; pack sequences with segment masks. The shape contract is already in place: `logits[:, :-1]` against `tokens[:, 1:]` (README, *Decoder-only causal LM*) | Loss matches `-log_p` on a known corpus |
 | 2.2 | Data pipeline | Streaming reader → tokenize → pack to `context_len` → shuffle → dedup/filter; configurable dataset (e.g. FineWeb / The Pile) | Deterministic across runs with a seed |
-| 2.3 | Optimizer | `AdamW` (decoupled weight decay), weight decay on weights only (not norms/biases), cosine LR + linear warmup, grad clip, **bf16** autocast | Loss curve smooth; no NaN with clip |
-| 2.4 | Single-GPU train loop | `train.py` + `eval.py`, checkpoint/resume, gradient accumulation | Reproducible run; resume restores loss trace |
+| 2.3 ✅ | Optimizer | `AdamW` (decoupled weight decay on 2D+ weights only, excluding norms/biases), cosine LR + linear warmup, grad clip, CUDA `bf16`/`fp16` autocast (`train.py`) | Implemented & tested (`tests/test_training.py`) |
+| 2.4 ✅ | Single-GPU train loop | `train.py` with periodic val perplexity, throughput logging, checkpoint/resume, gradient accumulation | Reproducible run & checkpoint resume tested (`tests/test_training.py`) |
 | 2.5 | Distributed | DDP (single node) → **FSDP / DeepSpeed ZeRO-3** (multi-node), gradient accumulation, activation checkpointing, `FlashAttention` | Throughput scales with GPUs; loss/grad-norm identical to single-node (small run) |
 | 2.6 | Compute budget | Chinchilla target ≈ `20 × params` tokens (e.g. 7B → ~140B tokens) | Budget/hardware plan in `docs/`; MFU recorded |
 | 2.7 | Observability | Log loss, val perplexity, grad norm, LR, tokens/s, GPU util; checkpoint every N steps; eval on fixed validation set | Dashboards/run logs reproducible |
@@ -188,7 +187,7 @@ Goal: a safe, efficient serving stack.
 
 | # | Milestone | Details | Done when |
 |---|---|---|---|
-| 4.1 | Generation | Greedy decoding is complete for **both** families — `Transformer.generate(src, bos_id, ...)` and `CausalLM.generate(prompt, ...)`, sharing the early-stop/EOS-mode contract, and `CausalLM` decodes through a KV cache (§1.3). Still to add: sampling (temperature, top-k, top-p, min-p), seeded generation, and streaming. | Deterministic seeded output; stable streaming |
+| 4.1 | Generation | Greedy decoding is complete for **both** families, and `CausalLM.generate` now supports KV cache (§1.3) plus seeded sampling (`temperature`, `top_k`, `top_p`, `seed`). Still to add: min-p, beam search, and token streaming. | Deterministic seeded output (done); stable streaming |
 | 4.2 | Serving engine | **vLLM** (PagedAttention, continuous batching) or TGI/TensorRT-LLM; OpenAI-compatible HTTP API | Throughput/latency benchmarks (tokens/s, TTFT, TBT) |
 | 4.3 | Quantization | int8 / int4 (GPTQ, AWQ, bitsandbytes), FP8; KV-cache quantization | Quality drop measured on eval suite; memory reduced |
 | 4.4 | Hardware | Single → multi-GPU; tensor parallel for >7B | Cost/latency/throughput tradeoff documented |

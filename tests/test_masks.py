@@ -92,3 +92,11 @@ def test_cached_mask_rejects_bad_lengths():
         build_cached_self_attention_mask(tokens, 0, past_len=3)
     with pytest.raises(ValueError, match="non-negative"):
         build_cached_self_attention_mask(tokens, 0, past_len=-1)
+
+
+def test_cached_mask_defaults_to_tokens_device():
+    """Using meta tensors verifies device alignment without requiring a GPU."""
+    tokens = torch.empty((2, 4), dtype=torch.long, device="meta")
+    mask = build_cached_self_attention_mask(tokens, 0, past_len=3)
+    assert mask.device == tokens.device
+    assert mask.shape == (2, 1, 1, 4)

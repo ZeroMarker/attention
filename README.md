@@ -5,9 +5,11 @@ A readable, from-scratch PyTorch implementation of the Transformer from
 (Vaswani et al., 2017): the paper's encoder–decoder model **and** the
 decoder-only causal language model that the modern LLM path is built on.
 
-> **Status: MVP.** Both model families run training forward passes and batched
-> greedy decoding, and `CausalLM` decodes through a KV cache. There is no
-> training loop, tokenizer, or sampling yet; see [ROADMAP.md](ROADMAP.md).
+> **Status: Phase 1 complete + minimal training loop.** Both model families run
+> training forward passes and batched greedy decoding; `CausalLM` supports modern
+> LLM building blocks (Pre-RMSNorm, RoPE, SwiGLU, GQA, weight tying), KV cache,
+> a from-scratch byte-level BPE tokenizer, and a minimal `train.py` loop.
+> See [ROADMAP.md](ROADMAP.md).
 
 ## Model families
 
@@ -25,17 +27,18 @@ near-identical layer class that would have to be kept in sync.
 
 ## What is implemented
 
-- Scaled dot-product and multi-head attention
-- Fixed sinusoidal positional encoding
-- Position-wise feed-forward networks with ReLU or GELU
-- Post-norm encoder, decoder, and decoder-only stacks with residual connections
+- Scaled dot-product, multi-head, and grouped-query attention (GQA)
+- Fixed sinusoidal positional encoding and Rotary Position Embeddings (RoPE)
+- Position-wise feed-forward networks with ReLU, GELU, or SwiGLU
+- Post-norm (`LayerNorm`) and pre-norm (`RMSNorm`) stacks with optional weight tying
 - Automatic source-padding, target-padding, causal, and cross-attention masks
 - Batched greedy generation with optional EOS early stopping
 - Decoder-only causal language model with greedy continuation
 - KV cache: per-layer K/V reuse, so decoding advances one position per step
+- From-scratch byte-level BPE tokenizer (`ByteBPETokenizer`) and minimal `train.py` loop
 - Xavier uniform initialization (paper §3.4)
-- Tests for components, masking, end-to-end shape behavior, training,
-  generation, initialization, and cache equivalence
+- Tests for components, masking, modern LLM blocks, training/resume, generation,
+  initialization, and cache equivalence
 
 The implementation intentionally uses explicit PyTorch tensor operations
 instead of `torch.nn.Transformer`, making the model useful as a compact
@@ -366,12 +369,19 @@ Xavier uniform initialization.
 - [x] Component and end-to-end tests
 - [x] Xavier initialization (paper §3.4)
 - [x] KV cache for incremental decoding
-- [ ] Training loop and example dataset
-- [ ] Tokenizer
-- [ ] Sampling and beam-search decoding
+- [x] Modern LLM building blocks (RMSNorm, RoPE, SwiGLU, GQA, weight tying)
+- [x] Byte-level BPE tokenizer (`ByteBPETokenizer`) and offline sharding (`prepare_data.py`)
+- [x] Minimal single-GPU / CPU training loop (`train.py` with Flash SDPA, `--compile`, `--data-dir`, `--arch classic|modern`)
+- [x] Seeded sampling decoding (`temperature`, `top_k`, `top_p`)
+- [ ] Beam search and streaming decoding
 
 See [ROADMAP.md](ROADMAP.md) for the full model-development, training,
-evaluation, and deployment plan.
+evaluation, and deployment plan,
+[docs/transformer-evolution.md](docs/transformer-evolution.md) for a curated
+overview of Transformer architecture evolution and landmark papers mapped to
+this repository, and
+[docs/colab-l4-training-plan.md](docs/colab-l4-training-plan.md) for the
+staged Colab L4 training plan and CU budget.
 
 ## License
 

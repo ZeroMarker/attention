@@ -9,7 +9,9 @@ import math
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
+from .embeddings import apply_rotary_pos_emb
 from .utils import apply_mask, softmax_attention
 
 
@@ -59,26 +61,39 @@ class MultiHeadAttention(nn.Module):
     attention, shaped ``(batch, n_head, seq, d_k)``.
     """
 
-    def __init__(self, d_model: int, n_head: int, dropout: float = 0.1) -> None:
+    def __init__(
+        self,
+        d_model: int,
+        n_head: int,
+        dropout: float = 0.1,
+        n_kv_head: int | None = None,
+        use_flash_attn: bool = False,
+    ) -> None:
         super().__init__()
         if d_model % n_head != 0:
             raise ValueError("d_model must be divisible by n_head")
         self.d_model = d_model
         self.n_head = n_head
+        self.n_kv_head = n_head if n_kv_head is None else n_kv_head
+        if self.n_kv_head < 1 or n_head % self.n_kv_head != 0:
+            raise ValueError("n_kv_head must be positive and divide n_head")
+        self.n_rep = n_head // self.n_kv_head
         self.d_k = d_model // n_head
+        self.dropout_p = dropout
+        self.use_flash_attn = use_flash_attn
 
         self.w_q = nn.Linear(d_model, d_model)
-        self.w_k = nn.Linear(d_model, d_model)
-        self.w_v = nn.Linear(d_model, d_model)
+        self.w_k = nn.Linear(d_model, self.n_kv_head * self.d_k)
+        self.w_v = nn.Linear(d_model, self.n_kv_head * self.d_k)
         self.w_o = nn.Linear(d_model, d_model)
 
         self.dropout = nn.Dropout(dropout)
 
-    def _project_heads(self, x: torch.Tensor) -> torch.Tensor:
+    def _project_heads(self, x: torch.Tensor, n_heads: int) -> torch.Tensor:
         batch, seq, _ = x.size()
         return (
-            x.view(batch, seq, self.n_head, self.d_k)
-            .transpose(1, 2)  # (batch, n_head, seq, d_k)
+            x.view(batch, seq, n_heads, self.d_k)
+            .transpose(1, 2)  # (batch, n_heads, seq, d_k)
         )
 
     def forward(
@@ -89,43 +104,70 @@ class MultiHeadAttention(nn.Module):
         mask: torch.Tensor | None = None,
         past_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
         use_cache: bool = False,
+        rope_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
-        """Run multi-head attention.
+        """Run multi-head (or grouped-query) attention.
 
         Args:
             query: ``(batch, seq_q, d_model)``.
             key/value: default to ``query`` for self-attention.
             mask: optional boolean mask, broadcastable over ``(seq_q, seq_k)``.
             past_kv: optional ``(k, v)`` from a previous step, each
-                ``(batch, n_head, past_len, d_k)``. Concatenated onto the newly
+                ``(batch, n_kv_head, past_len, d_k)``. Concatenated onto the newly
                 projected keys and values so each step attends over the whole
                 prefix without recomputing it. Self-attention only; cross
                 attention has nothing to reuse.
             use_cache: return the concatenated ``(k, v)`` for the next step.
+            rope_cos_sin: optional ``(cos, sin)`` rotary tables for the new
+                query/key positions, applied before KV cache concatenation.
 
         Returns:
             ``(output, attention_weights, present)`` where ``output`` is
             ``(batch, seq_q, d_model)``, ``attention_weights`` is
             ``(batch, n_head, seq_q, seq_k)``, and ``present`` is the updated
-            ``(k, v)`` when ``use_cache`` is True and ``None`` otherwise.
+            ``(k, v)`` of shape ``(batch, n_kv_head, seq_k, d_k)`` when
+            ``use_cache`` is True and ``None`` otherwise.
         """
         if key is None:
             key = query
         if value is None:
             value = query
 
-        q = self._project_heads(self.w_q(query))
-        k = self._project_heads(self.w_k(key))
-        v = self._project_heads(self.w_v(value))
+        q = self._project_heads(self.w_q(query), self.n_head)
+        k = self._project_heads(self.w_k(key), self.n_kv_head)
+        v = self._project_heads(self.w_v(value), self.n_kv_head)
+
+        if rope_cos_sin is not None:
+            cos, sin = rope_cos_sin
+            q, k = apply_rotary_pos_emb(q, k, cos, sin)
 
         if past_kv is not None:
             past_k, past_v = past_kv
             k = torch.cat((past_k, k), dim=-2)
             v = torch.cat((past_v, v), dim=-2)
 
-        attended, weights = scaled_dot_product_attention(q, k, v, mask, self.dropout)
-
         present = (k, v) if use_cache else None
+
+        if self.n_rep > 1:
+            k_attn = k.repeat_interleave(self.n_rep, dim=1)
+            v_attn = v.repeat_interleave(self.n_rep, dim=1)
+        else:
+            k_attn, v_attn = k, v
+
+        if self.use_flash_attn:
+            attended = F.scaled_dot_product_attention(
+                q,
+                k_attn,
+                v_attn,
+                attn_mask=mask,
+                dropout_p=self.dropout_p if self.training else 0.0,
+                is_causal=False,
+            )
+            weights: torch.Tensor | None = None
+        else:
+            attended, weights = scaled_dot_product_attention(
+                q, k_attn, v_attn, mask, self.dropout
+            )
 
         batch, _, seq, _ = attended.size()
         attended = (

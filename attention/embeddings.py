@@ -68,3 +68,82 @@ class PositionalEncoding(nn.Module):
             )
         x = x + self.pe[:, offset:end].to(x.device)
         return self.dropout(x)
+
+
+def _rotate_half(x: torch.Tensor) -> torch.Tensor:
+    half = x.size(-1) // 2
+    x1, x2 = x[..., :half], x[..., half:]
+    return torch.cat((-x2, x1), dim=-1)
+
+
+def apply_rotary_pos_emb(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Apply rotary position embeddings to query and key head tensors.
+
+    Args:
+        q: ``(batch, n_head, seq, head_dim)``.
+        k: ``(batch, n_kv_head, seq, head_dim)``.
+        cos, sin: ``(1, 1, seq, head_dim)`` broadcastable over batch and heads.
+    """
+    q_rot = (q * cos) + (_rotate_half(q) * sin)
+    k_rot = (k * cos) + (_rotate_half(k) * sin)
+    return q_rot, k_rot
+
+
+class RotaryEmbedding(nn.Module):
+    """Precomputed Rotary Position Embedding (RoPE, Su et al., 2021).
+
+    Stores ``cos`` and ``sin`` tables as non-persistent buffers up to
+    ``max_len`` and slices them by ``[offset : offset + seq_len]`` so
+    incremental KV-cache decoding places each new token at its true absolute
+    position.
+    """
+
+    def __init__(
+        self,
+        head_dim: int,
+        max_len: int = 512,
+        theta: float = 10_000.0,
+    ) -> None:
+        super().__init__()
+        if head_dim % 2 != 0:
+            raise ValueError(f"head_dim must be even for RoPE, got {head_dim}")
+        self.head_dim = head_dim
+        self.max_len = max_len
+        self.theta = theta
+
+        inv_freq = 1.0 / (
+            theta ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim)
+        )
+        positions = torch.arange(max_len, dtype=torch.float32)
+        freqs = torch.outer(positions, inv_freq)  # (max_len, head_dim // 2)
+        emb = torch.cat((freqs, freqs), dim=-1)  # (max_len, head_dim)
+
+        self.register_buffer("cos_cached", emb.cos()[None, None, :, :], persistent=False)
+        self.register_buffer("sin_cached", emb.sin()[None, None, :, :], persistent=False)
+
+    def forward(
+        self,
+        seq_len: int,
+        offset: int = 0,
+        device: torch.device | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if offset < 0:
+            raise ValueError(f"offset must be non-negative, got {offset}")
+        end = offset + seq_len
+        if end > self.cos_cached.size(2):
+            raise ValueError(
+                f"sequence length {end} (offset {offset} + {seq_len}) "
+                f"exceeds max_len {self.cos_cached.size(2)}"
+            )
+        cos = self.cos_cached[:, :, offset:end, :]
+        sin = self.sin_cached[:, :, offset:end, :]
+        if device is not None or dtype is not None:
+            cos = cos.to(device=device, dtype=dtype)
+            sin = sin.to(device=device, dtype=dtype)
+        return cos, sin

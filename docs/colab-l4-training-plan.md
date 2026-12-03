@@ -1,0 +1,120 @@
+# Colab L4 训练计划（基于实测规格与 CU 预算）
+
+本计划基于本机已实测的 Colab L4 环境规格与 Google AI Pro 额度，规划从零预训练（本仓库 `attention.CausalLM`）以及小模型微调（SFT / QLoRA）的分阶段实验路线，控制每次运行的 CU 消耗并保证可复现、可断点续训。
+
+---
+
+## 1. 硬件与额度基线（实测）
+
+| 项目 | 实测值 | 对训练的直接影响 |
+|---|---|---|
+| GPU | NVIDIA L4（Ada Lovelace，**23,034 MiB / 24 GB**，CUDA 13.0） | 原生支持 **bf16**（无需 `GradScaler`），24 GB 可轻松容纳 125M 全参预训练或 7B QLoRA 微调 |
+| 实测算力 | FP32 **27.1 TFLOPS** / **BF16 59.9 TFLOPS** | 开启 `bf16` + `torch.compile` + Flash SDPA 后，有效算力约 18–24 TFLOPS（MFU 30–40%） |
+| CPU / 内存 / 盘 | 12 vCPU / 53 GiB RAM / 235 GiB `/content` | 可在本地磁盘缓存 GB 级 token bin 文件，不卡 I/O |
+| 扣费速率 | **2.33 CU/hr**（空闲同样扣费） | 每月 200 CU（90 天滚动过期）≈ **85.8 小时 L4**；当前可用约 197.8 CU |
+| 会话约束 | AI Pro 无保障后台常驻；避免 `colab ssh` | 单次运行控制在 **≤ 2–3 小时**，每 15–30 分钟落盘 Checkpoint 并同步外部存储，结束立刻 `colab stop` |
+
+---
+
+## 2. 主线 A：`attention.CausalLM` 从零预训练（4 阶段）
+
+按 Chinchilla 最优配比（$D \approx 20N$）与训练计算量 $C \approx 6ND$ 估算（基于 L4 bf16 有效算力 18–22 TFLOPS）：
+
+| 阶段 | 模型规模 | 配置要点 | 数据与 Token 预算 | 预计耗时 | 预计消耗 | 核心目标 / 验收标准 |
+|---|---|---|---|---:|---:|---|
+| **Stage 0：冒烟与基线** | ~1.5M (`micro`) | `d=128, L=4, H=4, KV=2, seq=256` | 内置 / TinyStories 1M tok | 3–5 分钟 | **< 0.2 CU** | 验证 L4 bf16、`build_cached_self_attention_mask` GPU 路径、Checkpoint 续训、实测 `tok/s` 与显存峰值 |
+| **Stage 1：现代栈消融** | ~15M | `d=384, L=6, H=6, KV=2, d_ff=1024, seq=512, vocab=8192` | TinyStories ~300M tok（Chinchilla） | 30–45 分钟 × 2 组 | **~2.5–3.5 CU** | ① 对比「2017 Post-LN+Sinusoidal+ReLU+MHA」vs「Pre-RMSNorm+RoPE+SwiGLU+GQA」同预算验证 PPL（闭合 ROADMAP §1.2）；② 产出流畅英文短故事生成样本 |
+| **Stage 2：通用小模型** | ~50M | `d=512, L=8, H=8, KV=4, d_ff=1408, seq=1024, vocab=16384` | FineWeb-Edu 1B tok（Chinchilla） | 4–5 小时（分 2–3 段） | **~10–12 CU** | 跑通多段 `--resume` 续训、验证集 PPL 稳定下降、记录 MFU 与 tokens/s 曲线 |
+| **Stage 3：125M 完整预训练（可选）** | ~125M (`small`) | `d=768, L=12, H=12, KV=4, d_ff=2048, seq=1024, vocab=32000` | FineWeb-Edu 2.5B tok（Chinchilla） | 22–26 小时（分批） | **~51–61 CU** | 仅在 Stage 1–2 接入 memmap 数据集 + Flash SDPA + `torch.compile` 后启动，作为可评测基座进入 Phase 3 |
+
+> **总预算建议**：先用 **≤ 15 CU**（不到月度额度的 8%）完整打通 Stage 0 + Stage 1 + Stage 2，拿到全套实测数据与对比文档后，再决定是否投入 ~55 CU 跑 Stage 3。
+
+### Stage 1 所需的 3 项加速（均已合入代码）
+
+1. **PyTorch 原生 Flash/MemEfficient SDPA**（已实现：`--flash-attn` / `use_flash_attn=True`）：保留手写版作默认参考对照，`stage1`/`mini` 预设默认开启。
+2. **`--compile` 开关**（已实现：`torch.compile(model)`）：L4（Ada 架构）上通常额外提速 **1.3×–1.6×**。
+3. **预分词二进制数据管线**（已实现：`prepare_data.py` + `train.py --data-dir`）：将语料离线切分为 `train.bin` / `val.bin`（`int32`）与 `tokenizer.json`，训练时零拷贝 `memmap` 随机切片。
+
+**Stage 1 消融参考命令（现代栈 vs 2017 原版，同数据同预算）**：
+```bash
+# 1. 离线预分词
+python3 prepare_data.py --input tinystories.txt --out-dir data/ts --vocab-size 8192
+
+# 2. 现代栈（Pre-RMSNorm + RoPE + SwiGLU + GQA + Weight Tying）
+python3 train.py --data-dir data/ts --preset stage1 --arch modern --flash-attn --compile \
+  --steps 2000 --batch-size 32 --seq-len 512 --precision bf16 --save-dir runs/s1-modern
+
+# 3. 2017 原版基线（Post-LN + Sinusoidal + ReLU + MHA）
+python3 train.py --data-dir data/ts --preset stage1 --arch classic --flash-attn --compile \
+  --steps 2000 --batch-size 32 --seq-len 512 --precision bf16 --save-dir runs/s1-classic
+```
+
+---
+
+## 3. 主线 B：L4 微调现成开源小模型（衔接 `~/llm/TODO.md`）
+
+如果目标是在特定下游任务（如字幕校对、术语翻译、结构化抽取、领域问答）上快速得到可用模型，24 GB L4 非常适合做 **SFT / LoRA / QLoRA / DPO**：
+
+| 方案 | 推荐基座 | 精度与方法 | 显存占用 | 典型数据量 | 预计耗时 | 预计消耗 |
+|---|---|---|---|---|---:|---:|
+| **全参 SFT** | 0.5B–1.5B（如 Qwen3-0.6B / 1.7B） | bf16 + grad checkpointing | ~10–18 GB | 5k–50k 条 | 0.5–2 小时 | **1.2–4.7 CU** |
+| **bf16 LoRA** | 3B–4B（如 Qwen3-4B / Llama-3.2-3B） | bf16 + LoRA ($r=16\text{–}32$) | ~12–18 GB | 5k–20k 条 | 1–2 小时 | **2.3–4.7 CU** |
+| **4-bit QLoRA** | 7B–8B（如 Qwen3-8B / Llama-3.1-8B） | NF4 + bf16 compute + LoRA | ~12–16 GB | 5k–20k 条 | 1.5–3 小时 | **3.5–7.0 CU** |
+| **DPO 对齐** | 上述 SFT 后的 LoRA 权重 | QLoRA + DPO（TRL / Unsloth） | ~14–18 GB | 2k–10k 偏好对 | 0.5–1.5 小时 | **1.2–3.5 CU** |
+
+---
+
+## 4. Colab CLI 标准执行流程
+
+参考 `~/llm/docs/colab-cli-2026.md`，全程走 `colab exec` / `colab run`，不用 `colab ssh`：
+
+```bash
+# 1. 开机并确认余额与 GPU
+colab new -s train-l4 --gpu L4
+colab usage
+colab exec -s train-l4 "nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv"
+
+# 2. 拉取代码并运行 Stage 0 冒烟（~3 分钟）
+colab exec -s train-l4 "
+git clone https://github.com/ZeroMarker/attention.git /content/attention || git -C /content/attention pull
+cd /content/attention && python3 train.py \
+  --preset micro --steps 200 --batch-size 32 --seq-len 256 \
+  --eval-interval 50 --precision bf16 --save-dir /content/runs/stage0
+"
+
+# 3. 备份 checkpoint（建议同步到 R2 或 Google Drive，避免 VM 回收丢权重）
+# rclone copy /content/runs/stage0 r2:bucket/attention/stage0
+
+# 4. 训练结束或暂停时务必立刻释放，避免空转扣 2.33 CU/hr
+colab stop -s train-l4
+colab usage
+```
+
+---
+
+## 5. 实测记录
+
+### Stage 0 冒烟实测（2026-12-03，Kaggle Tesla T4）
+
+> 注：当日 Colab 后端 `POST /tun/m/assign` 出现区域性 503（CLI 与网页端均无法分配），先在 Kaggle 免费 Tesla T4 完成 Stage 0 全链路验证（`markchen77/attention-stage0-smoke` v2）。
+
+| 项目 | 实测结果 |
+|---|---|
+| 硬件与软件 | Tesla T4（14,911 MiB）、PyTorch 2.11.0+cu130、CUDA 13.0 |
+| 自动精度 | `torch.float16` + `GradScaler`（Turing `sm_75` 自动跳过软件模拟 bf16） |
+| 单元测试 | 86 passed（10.66s） |
+| CUDA KV Cache | `classic` / `modern` 均 `max_diff = 7.15e-07`，`generate` 缓存/非缓存逐 token 一致 |
+| 模型与配置 | `micro`（838,272 参数，Pre-RMSNorm + RoPE + SwiGLU + GQA + Weight Tying），`batch=32`，`seq_len=256`，`vocab=384` |
+| 训练吞吐 / 峰值显存 | **204k–215k tok/s** / **513.2 MiB** |
+| Part 1（150 步） | 8.05s，`val_loss: 0.0101 → 0.0082 → 0.0065` |
+| Resume（+50 步至 200） | 2.54s，`val_loss → 0.0061`，9.66 MB checkpoint 续训正常 |
+
+---
+
+## 6. 记录与复盘清单（每次运行必填）
+
+每次 L4 实验结束后，将以下指标整理进实验记录文档：
+- **环境与成本**：日期、PyTorch/CUDA 版本、会话起止 `colab usage` 差值（实耗 CU）。
+- **吞吐与显存**：`tokens/s`、`torch.cuda.max_memory_allocated()` 峰值显存、估算 MFU。
+- **质量指标**：train/val loss 曲线、最终验证集 PPL、固定 prompt 贪心/采样生成样本（对比训练前后）。
+- **结论与下一步**：是否达到当前阶段验收标准，以及下一阶段的超参/数据调整。

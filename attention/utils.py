@@ -81,6 +81,8 @@ def build_cached_self_attention_mask(
         pad_id: Token ID treated as padding.
         past_len: Number of positions already in the cache.
     """
+    if device is None:
+        device = tokens.device
     seq_k = tokens.size(-1)
     new_len = seq_k - past_len
     if new_len < 1:
@@ -89,9 +91,9 @@ def build_cached_self_attention_mask(
         )
     if past_len < 0:
         raise ValueError(f"past_len must be non-negative, got {past_len}")
-    key_mask = make_padding_mask(tokens, pad_id).unsqueeze(1).unsqueeze(2)
+    key_mask = make_padding_mask(tokens, pad_id).unsqueeze(1).unsqueeze(2).to(device)
     causal = make_causal_mask(seq_k, device)[-new_len:]
-    return key_mask & causal.unsqueeze(0).unsqueeze(0)
+    return (key_mask & causal.unsqueeze(0).unsqueeze(0)).contiguous()
 
 
 def apply_mask(scores: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:

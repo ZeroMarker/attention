@@ -21,10 +21,12 @@ from __future__ import annotations
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from .config import TransformerConfig
-from .embeddings import PositionalEncoding, TokenEmbedding
+from .embeddings import PositionalEncoding, RotaryEmbedding, TokenEmbedding
 from .encoder import Encoder, EncoderLayer
+from .norm import make_norm
 from .utils import (
     build_cached_self_attention_mask,
     build_self_attention_mask,
@@ -63,16 +65,42 @@ class CausalLM(nn.Module):
         self.config = config
 
         self.token_embedding = TokenEmbedding(config.vocab_size, config.d_model)
-        self.positional_encoding = PositionalEncoding(
-            config.d_model, config.max_seq_len, config.dropout
-        )
+        if config.pos_encoding == "rope":
+            self.positional_encoding: PositionalEncoding | None = None
+            self.embed_dropout: nn.Dropout | None = nn.Dropout(config.dropout)
+            self.rope: RotaryEmbedding | None = RotaryEmbedding(
+                config.d_model // config.n_head,
+                config.max_seq_len,
+                config.rope_theta,
+            )
+        else:
+            self.positional_encoding = PositionalEncoding(
+                config.d_model, config.max_seq_len, config.dropout
+            )
+            self.embed_dropout = None
+            self.rope = None
+
         block = EncoderLayer(
-            config.d_model, config.n_head, config.d_ff, config.dropout, config.activation
+            config.d_model,
+            config.n_head,
+            config.d_ff,
+            config.dropout,
+            config.activation,
+            norm_type=config.norm_type,
+            pre_norm=config.pre_norm,
+            n_kv_head=config.n_kv_head,
+            use_flash_attn=config.use_flash_attn,
         )
         self.blocks = Encoder(block, config.n_layers)
+        self.final_norm: nn.Module | None = (
+            make_norm(config.norm_type, config.d_model) if config.pre_norm else None
+        )
         self.output_proj = nn.Linear(config.d_model, config.vocab_size, bias=False)
 
         initialize_weights(self)
+
+        if config.tie_word_embeddings:
+            self.output_proj.weight = self.token_embedding.embedding.weight
 
     def forward(self, tokens: torch.Tensor) -> torch.Tensor:
         """Return next-token logits of shape ``(batch, seq, vocab_size)``.
@@ -149,11 +177,54 @@ class CausalLM(nn.Module):
                 tokens, self.config.pad_id, past_len
             )
 
-        hidden = self.positional_encoding(
-            self.token_embedding(new_tokens), offset=past_len
+        hidden = self.token_embedding(new_tokens)
+        rope_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None
+        if self.rope is not None:
+            if self.embed_dropout is not None:
+                hidden = self.embed_dropout(hidden)
+            rope_cos_sin = self.rope(
+                new_tokens.size(1),
+                offset=past_len,
+                device=hidden.device,
+                dtype=hidden.dtype,
+            )
+        else:
+            assert self.positional_encoding is not None
+            hidden = self.positional_encoding(hidden, offset=past_len)
+
+        hidden, presents = self.blocks(
+            hidden, mask, past_key_values, use_cache, rope_cos_sin=rope_cos_sin
         )
-        hidden, presents = self.blocks(hidden, mask, past_key_values, use_cache)
+        if self.final_norm is not None:
+            hidden = self.final_norm(hidden)
         return self.output_proj(hidden), presents
+
+    @staticmethod
+    def _sample_next_token(
+        logits: torch.Tensor,
+        temperature: float,
+        top_k: int | None,
+        top_p: float | None,
+        generator: torch.Generator | None,
+    ) -> torch.Tensor:
+        if temperature == 0.0:
+            return logits.argmax(dim=-1)
+        scaled = logits / temperature
+        if top_k is not None:
+            k = min(top_k, scaled.size(-1))
+            threshold = torch.topk(scaled, k, dim=-1).values[..., -1, None]
+            scaled = scaled.masked_fill(scaled < threshold, float("-inf"))
+        if top_p is not None and top_p < 1.0:
+            sorted_logits, sorted_indices = torch.sort(scaled, descending=True, dim=-1)
+            probs = F.softmax(sorted_logits, dim=-1)
+            cumprobs = torch.cumsum(probs, dim=-1)
+            remove = cumprobs > top_p
+            remove[..., 1:] = remove[..., :-1].clone()
+            remove[..., 0] = False
+            sorted_logits = sorted_logits.masked_fill(remove, float("-inf"))
+            scaled = torch.empty_like(scaled).scatter_(-1, sorted_indices, sorted_logits)
+        probs = F.softmax(scaled, dim=-1)
+        return torch.multinomial(probs, num_samples=1, generator=generator).squeeze(-1)
 
     @torch.no_grad()
     def generate(
@@ -162,8 +233,12 @@ class CausalLM(nn.Module):
         eos_id: int | None = None,
         max_new_tokens: int = 64,
         use_cache: bool = True,
+        temperature: float = 0.0,
+        top_k: int | None = None,
+        top_p: float | None = None,
+        seed: int | None = None,
     ) -> torch.Tensor:
-        """Greedily continue ``prompt`` token by token.
+        """Continue ``prompt`` token by token (greedy by default, or sampled).
 
         The returned tensor has shape ``(batch, prompt_len + generated)`` and
         begins with ``prompt`` unchanged. Once an item emits ``eos_id``, its
@@ -174,11 +249,12 @@ class CausalLM(nn.Module):
             prompt: Token IDs with shape ``(batch, prompt_len)``, ``prompt_len >= 1``.
             eos_id: Optional token ID that stops an item's decoding.
             max_new_tokens: Maximum number of tokens to append to the prompt.
-            use_cache: reuse each layer's K/V across steps, so every step
-                processes one new position instead of re-running the whole
-                prefix. This is the default and yields identical tokens; pass
-                ``False`` to fall back to the full-prefix recomputation (slower,
-                but the reference path the cache is tested against).
+            use_cache: reuse each layer's K/V across steps.
+            temperature: ``0.0`` (default) selects greedy ``argmax``; ``> 0``
+                samples from ``softmax(logits / temperature)``.
+            top_k: Optional top-k truncation applied when ``temperature > 0``.
+            top_p: Optional nucleus (top-p) truncation in ``(0, 1]``.
+            seed: Optional RNG seed for reproducible sampling.
         """
         if prompt.ndim != 2:
             raise ValueError("prompt must have shape (batch, prompt_len)")
@@ -188,6 +264,12 @@ class CausalLM(nn.Module):
             raise ValueError("prompt must contain at least one token")
         if max_new_tokens < 1:
             raise ValueError("max_new_tokens must be at least 1")
+        if temperature < 0.0:
+            raise ValueError("temperature must be non-negative")
+        if top_k is not None and top_k < 1:
+            raise ValueError("top_k must be at least 1")
+        if top_p is not None and not (0.0 < top_p <= 1.0):
+            raise ValueError("top_p must be in (0, 1]")
         if prompt.size(1) + max_new_tokens > self.config.max_seq_len:
             raise ValueError(
                 "requested sequence length exceeds config.max_seq_len "
@@ -197,6 +279,10 @@ class CausalLM(nn.Module):
             raise ValueError(
                 f"eos_id must be between 0 and {self.config.vocab_size - 1}"
             )
+
+        generator: torch.Generator | None = None
+        if seed is not None and temperature > 0.0:
+            generator = torch.Generator(device=prompt.device).manual_seed(seed)
 
         was_training = self.training
         self.eval()
@@ -220,7 +306,9 @@ class CausalLM(nn.Module):
                         generated, past_key_values, use_cache=True
                     )
                 step_logits = logits if use_cache else self.forward(generated)
-                next_token = step_logits[:, -1].argmax(dim=-1)
+                next_token = self._sample_next_token(
+                    step_logits[:, -1], temperature, top_k, top_p, generator
+                )
                 logits = None
 
                 if eos_id is not None:
