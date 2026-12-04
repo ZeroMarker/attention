@@ -290,7 +290,7 @@ def run_training(args: argparse.Namespace) -> dict[str, float]:
     print(
         f"device={device} amp={amp_dtype or 'fp32'} arch={args.arch} "
         f"flash={config.use_flash_attn} compile={args.compile} "
-        f"params={n_params:,} vocab={tokenizer.vocab_size} "
+        f"params={n_params:,} vocab={config.vocab_size} "
         f"train_tokens={train_data.size(0):,} val_tokens={val_data.size(0):,}"
     )
 
@@ -329,10 +329,11 @@ def run_training(args: argparse.Namespace) -> dict[str, float]:
                 loss.backward()
             accum_loss += loss.item()
 
+        grad_norm = 0.0
         if args.grad_clip > 0:
             if use_scaler:
                 scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+            grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip))
 
         if use_scaler:
             scaler.step(optimizer)
@@ -359,17 +360,34 @@ def run_training(args: argparse.Namespace) -> dict[str, float]:
             print(
                 f"step {step + 1:5d}/{args.steps} | lr {lr:.2e} | "
                 f"train_loss {last_train_loss:.4f} | val_loss {last_val_loss:.4f} | "
-                f"val_ppl {ppl:.2f} | {tok_s:,.0f} tok/s"
+                f"val_ppl {ppl:.2f} | gnorm {grad_norm:.2f} | {tok_s:,.0f} tok/s",
+                flush=True,
             )
             if args.save_dir:
+                save_dir_path = Path(args.save_dir)
                 save_checkpoint(
-                    Path(args.save_dir) / "checkpoint.pt",
+                    save_dir_path / "checkpoint.pt",
                     model,
                     optimizer,
                     tokenizer,
                     step=step + 1,
                     val_loss=last_val_loss,
                 )
+                with (save_dir_path / "metrics.jsonl").open("a", encoding="utf-8") as mf:
+                    mf.write(
+                        json.dumps(
+                            {
+                                "step": step + 1,
+                                "lr": lr,
+                                "train_loss": round(last_train_loss, 5),
+                                "val_loss": round(last_val_loss, 5),
+                                "val_ppl": round(ppl, 3),
+                                "grad_norm": round(grad_norm, 4),
+                                "tok_per_sec": round(tok_s, 1),
+                            }
+                        )
+                        + "\n"
+                    )
 
     if args.sample_prompt:
         prompt_ids = tokenizer.encode(args.sample_prompt)
