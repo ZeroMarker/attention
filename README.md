@@ -5,11 +5,13 @@ A readable, from-scratch PyTorch implementation of the Transformer from
 (Vaswani et al., 2017): the paper's encoder–decoder model **and** the
 decoder-only causal language model that the modern LLM path is built on.
 
-> **Status: Phase 1 complete + minimal training loop.** Both model families run
-> training forward passes and batched greedy decoding; `CausalLM` supports modern
-> LLM building blocks (Pre-RMSNorm, RoPE, SwiGLU, GQA, weight tying), KV cache,
-> a from-scratch byte-level BPE tokenizer, and a minimal `train.py` loop.
-> See [ROADMAP.md](ROADMAP.md).
+> **Status: Phase 1 complete + single-GPU pretraining loop verified through Stage 2 (49.3M on Colab L4).**
+> Both model families run training forward passes and batched decoding; `CausalLM`
+> supports modern LLM building blocks (Pre-RMSNorm, RoPE, SwiGLU, GQA, weight
+> tying, Flash SDPA `is_causal` + native GQA), KV cache, seeded sampling,
+> `ByteBPETokenizer` / `tiktoken` offline sharding (`prepare_data.py`), and a
+> single-GPU training loop (`train.py` with `bf16`/`fp16` AMP, `torch.compile`,
+> `metrics.jsonl`, and multi-segment `--resume`). See [ROADMAP.md](ROADMAP.md).
 
 ## Model families
 
@@ -77,13 +79,14 @@ tokens → TokenEmbedding → + PositionalEncoding → [EncoderLayer] × n_layer
 
 Two consequences worth knowing:
 
-- Only the mask changes for the LLM path. The attention mask
-  (`build_self_attention_mask(..., causal=True)`) is the single place that
-  enforces causality, and the model has no source sequence at all — so
+- Only the mask (or `is_causal=True` under Flash SDPA when `pad_id < 0`) changes
+  for the LLM path, and the model has no source sequence at all — so
   `generate()` takes a prompt instead of a `src`.
-- Positions are still absolute sinusoids. RoPE, RMSNorm, SwiGLU, and GQA are
-  §1.2 of the roadmap. The KV cache (§1.3) is implemented — see
-  [KV cache](#kv-cache).
+- Modern LLM defaults (`Pre-RMSNorm`, `RoPE`, `SwiGLU`, `GQA`, weight tying,
+  Flash SDPA) are opt-in via `TransformerConfig` presets (`.micro()`, `.stage1()`,
+  `.mini()`, `.small()`), while the base `TransformerConfig()` defaults remain
+  faithful to the 2017 paper. The KV cache (§1.3) works with both sinusoidal PE
+  and RoPE — see [KV cache](#kv-cache).
 
 ## Installation
 
@@ -166,10 +169,27 @@ loss = F.cross_entropy(
 )
 ```
 
-This repository provides the model components only; optimizer setup, batching,
-checkpointing, and dataset code remain roadmap items. The decoder-only path
-uses the same objective over a single sequence — see
-[Decoder-only causal LM](#decoder-only-causal-lm).
+For end-to-end single-GPU / CPU pretraining of `CausalLM` (decoupled AdamW,
+cosine LR + warmup, `--lr-max-steps` multi-segment `--resume`, `bf16`/`fp16`
+AMP, Flash SDPA, `torch.compile`, and `metrics.jsonl`), see `prepare_data.py`
+and `train.py`:
+
+```bash
+# 1. Offline tokenization to int32 memmap shards (built-in BPE or tiktoken)
+python prepare_data.py --input corpus.txt --out-dir data/shards --backend tiktoken
+
+# 2. Pretrain with FlashAttention is_causal fast path (pad_id=-100)
+python train.py --data-dir data/shards --preset mini --flash-attn --compile \
+  --steps 1000 --lr-max-steps 5000 --batch-size 16 --grad-accum 4 --seq-len 1024 \
+  --save-dir runs/mini
+
+# 3. Resume seamlessly across segments with monotonic cosine decay
+python train.py --data-dir data/shards --resume runs/mini/checkpoint.pt \
+  --flash-attn --compile --steps 2000 --lr-max-steps 5000 --save-dir runs/mini
+```
+
+The decoder-only path uses the same next-token objective over a single sequence —
+see [Decoder-only causal LM](#decoder-only-causal-lm).
 
 ## Greedy generation
 
@@ -296,8 +316,18 @@ prefix each step; see [Notes on §1.3](ROADMAP.md#notes-on-13).
 | `d_ff` | `2048` | Feed-forward hidden width |
 | `dropout` | `0.1` | Dropout probability |
 | `max_seq_len` | `512` | Maximum source or target length |
-| `activation` | `"relu"` | FFN activation: `"relu"` or `"gelu"` |
-| `pad_id` | `0` | Token ID treated as padding |
+| `activation` | `"relu"` | FFN activation: `"relu"`, `"gelu"`, or `"swiglu"` |
+| `pad_id` | `0` | Token ID treated as padding (use `-100` for packed pretraining to unlock Flash SDPA `is_causal=True`) |
+| `norm_type` | `"layernorm"` | Normalization layer: `"layernorm"` or `"rmsnorm"` |
+| `pre_norm` | `False` | Use Pre-Norm + final norm instead of 2017 Post-Norm |
+| `pos_encoding` | `"sinusoidal"` | Positional encoding: `"sinusoidal"` or `"rope"` |
+| `rope_theta` | `10000.0` | RoPE base frequency |
+| `n_kv_head` | `None` | Key/value heads for GQA (defaults to `n_head`) |
+| `tie_word_embeddings` | `False` | Share token embedding and output projection weights |
+| `use_flash_attn` | `False` | Use PyTorch `F.scaled_dot_product_attention` (with native `enable_gqa` and `is_causal` fast path) |
+
+Modern decoder-only presets are provided as classmethods: `TransformerConfig.micro()`
+(~1M), `.stage1()` (~10–15M), `.mini()` (~32–50M), and `.small()` (~125M).
 
 `d_model` must be divisible by `n_head`. The defaults match the main dimensions
 of the paper's base model; all fields can be overridden directly.
@@ -338,22 +368,31 @@ Xavier uniform initialization.
 .
 ├── attention/
 │   ├── __init__.py        # public exports
-│   ├── attention.py       # scaled dot-product / multi-head attention, KV cache
-│   ├── causal.py          # decoder-only CausalLM and cached generation
-│   ├── config.py          # TransformerConfig
+│   ├── attention.py       # scaled dot-product / MHA / GQA / Flash SDPA, KV cache
+│   ├── causal.py          # decoder-only CausalLM, KV-cached & sampled generation
+│   ├── config.py          # TransformerConfig and micro/stage1/mini/small presets
 │   ├── decoder.py         # decoder layer and stack
-│   ├── embeddings.py      # token embedding and positional encoding
+│   ├── embeddings.py      # token embedding, sinusoidal PE, and RoPE
 │   ├── encoder.py         # self-attention + FFN block and stack (both families)
-│   ├── feedforward.py     # position-wise feed-forward network
+│   ├── feedforward.py     # position-wise FFN (ReLU, GELU, SwiGLU)
+│   ├── norm.py            # LayerNorm / RMSNorm
+│   ├── tokenizer.py       # from-scratch ByteBPETokenizer
 │   ├── transformer.py     # encoder–decoder model and greedy generation
 │   └── utils.py           # mask helpers, attention numerics, initialization
-├── tests/
-│   ├── test_attention.py    # scaled dot-product and multi-head attention
-│   ├── test_causal.py       # decoder-only model, masking, training, cache
-│   ├── test_embeddings.py   # token embeddings and positional encoding
-│   ├── test_init.py         # Xavier initialization and zeroed biases
-│   ├── test_masks.py        # mask helpers
-│   └── test_transformer.py  # encoder–decoder end-to-end behavior
+├── docs/
+│   ├── colab-l4-training-plan.md  # staged T4/L4 training plan, peak hours & logs
+│   └── transformer-evolution.md   # Transformer architecture evolution & papers
+├── tests/                 # 91 unit tests covering all modules and training loop
+│   ├── test_attention.py
+│   ├── test_causal.py
+│   ├── test_embeddings.py
+│   ├── test_init.py
+│   ├── test_masks.py
+│   ├── test_modern.py
+│   ├── test_training.py
+│   └── test_transformer.py
+├── prepare_data.py        # offline BPE / tiktoken -> int32 memmap shard builder
+├── train.py               # single-GPU / CPU pretraining loop with resume & metrics
 ├── .github/workflows/     # CI: test matrix on Python 3.10–3.12
 ├── pyproject.toml         # packaging and pytest configuration
 ├── ROADMAP.md             # longer-term development plan

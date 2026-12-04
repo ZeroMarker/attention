@@ -4,12 +4,15 @@ A phased plan for turning the current Transformer package (`./attention`) into
 a trained and deployed LLM. Each phase lists concrete milestones, the repo work
 it implies, and an exit criterion.
 
-> Current state: **Phase 1 (§1.1–§1.6) + §2.3–§2.4 minimal loop done** —
+> Current state: **Phase 1 (§1.1–§1.6) complete + Phase 2 single-GPU pipeline verified through Stage 2 (49.3M on Colab L4)** —
 > encoder–decoder Transformer plus decoder-only `CausalLM` with modern blocks
-> (Pre-RMSNorm, RoPE, SwiGLU, GQA, weight tying, config presets), KV cache,
-> a from-scratch byte-level BPE tokenizer, and a minimal `train.py` loop
-> (decoupled AdamW, cosine LR + warmup, grad clip/accum, CUDA AMP, checkpoint
-> resume). Sampling, distributed training, evaluation suites, and serving remain.
+> (Pre-RMSNorm, RoPE, SwiGLU, GQA, weight tying, Flash SDPA `is_causal` + native
+> GQA, config presets), KV cache, seeded sampling, `ByteBPETokenizer` +
+> `tiktoken` offline `int32 memmap` sharding (`prepare_data.py`), and `train.py`
+> (decoupled AdamW, cosine LR + warmup + `--lr-max-steps`, grad clip/accum, CUDA
+> `bf16`/`fp16` AMP, `torch.compile`, `metrics.jsonl`, checkpoint resume).
+> Distributed training (DDP/FSDP), full 1B+ Chinchilla runs, evaluation suites,
+> and serving remain.
 
 ---
 
@@ -156,8 +159,8 @@ Goal: train at scale with a reproducible, observable pipeline.
 | 2.3 ✅ | Optimizer | `AdamW` (decoupled weight decay on 2D+ weights only, excluding norms/biases), cosine LR + linear warmup, grad clip, CUDA `bf16`/`fp16` autocast (`train.py`) | Implemented & tested (`tests/test_training.py`) |
 | 2.4 ✅ | Single-GPU train loop | `train.py` with periodic val perplexity, throughput logging, checkpoint/resume, gradient accumulation | Reproducible run & checkpoint resume tested (`tests/test_training.py`) |
 | 2.5 | Distributed | DDP (single node) → **FSDP / DeepSpeed ZeRO-3** (multi-node), gradient accumulation, activation checkpointing, `FlashAttention` | Throughput scales with GPUs; loss/grad-norm identical to single-node (small run) |
-| 2.6 | Compute budget | Chinchilla target ≈ `20 × params` tokens (e.g. 7B → ~140B tokens) | Budget/hardware plan in `docs/`; MFU recorded |
-| 2.7 | Observability | Log loss, val perplexity, grad norm, LR, tokens/s, GPU util; checkpoint every N steps; eval on fixed validation set | Dashboards/run logs reproducible |
+| 2.6 ✅ | Compute budget | Chinchilla target ≈ `20 × params` tokens; staged T4/L4 budget & MFU plan | Recorded in `docs/colab-l4-training-plan.md` (Stage 2 L4 49.3M FineWeb-Edu: 54.5k tok/s steady, 25.5%–27.0% MFU, 1.59 CU for 98.3M tok) |
+| 2.7 ✅ | Observability | Log loss, val perplexity, grad norm, LR, tokens/s to stdout + `metrics.jsonl`; checkpoint every `eval_interval`; fixed-prompt sampling | Implemented in `train.py` and verified on Stage 1 (T4) & Stage 2 (L4) runs |
 
 Exit criterion: a small-model run matches reference perplexity within a few
 percent at a target token budget.

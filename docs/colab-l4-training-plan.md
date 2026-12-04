@@ -160,7 +160,10 @@ colab usage
 
 **结论与下一步**：
 - **Stage 2 工程链路全通**：单卡 L4 上 50M 模型 `bf16` + Flash SDPA + `torch.compile` + FineWeb-Edu `int32 memmap` + 多段 `--resume` 全部跑通，训练极其稳定（全程无 NaN/尖刺，`gnorm` 维持在 `0.34–0.44`）。
-- **继续推向 Chinchilla 1B token**：当前仅消耗 **98.3M tokens**（约 Chinchilla 目标 1B tokens 的 10%，且 50k 词表在通用百科语料上前期主要收敛词频与基础句法，尚未完全展开事实知识）；后续可直接加载本地 `runs/stage2_mini/checkpoint.pt`（后续可增加 `--lr-max-steps` 支持跨段连续余弦衰减）再跑 2–3 段（约 4–5 小时 / ~10 CU）推至 1B tokens，预期 `val_ppl` 可进一步降至 ~25–35。
+- **继续推向 Chinchilla 1B token**：当前仅消耗 **98.3M tokens**（约 Chinchilla 目标 1B tokens 的 10%，且 50k 词表在通用百科语料上前期主要收敛词频与基础句法，尚未完全展开事实知识）；后续可直接加载本地 `runs/stage2_mini/checkpoint.pt` 再跑 2–3 段（约 4–5 小时 / ~10 CU）推至 1B tokens，预期 `val_ppl` 可进一步降至 ~25–35。
+- **已合入的下一轮加速优化（`7806f92`，91 tests passed）**：
+  1. `pad_id=-100` + `use_flash_attn=True` 自动走 PyTorch SDPA `is_causal=True, attn_mask=None` + 原生 `enable_gqa=True` 零拷贝快路径，解锁 FlashAttention-2 并避免把 `<|endoftext|>` 当 padding 屏蔽；
+  2. `train.py` 新增 `--lr-max-steps` 与 `--pad-id`，跨段 `--resume` 保持全局单调余弦退火。
 
 ---
 
