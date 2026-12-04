@@ -242,7 +242,7 @@ def run_training(args: argparse.Namespace) -> dict[str, float]:
             vocab_size=vocab_size,
             max_seq_len=args.seq_len,
             dropout=args.dropout,
-            pad_id=pad_id,
+            pad_id=args.pad_id if args.pad_id is not None else pad_id,
         )
         if args.flash_attn:
             overrides["use_flash_attn"] = True
@@ -299,10 +299,12 @@ def run_training(args: argparse.Namespace) -> dict[str, float]:
     last_val_loss = float("nan")
     tokens_per_step = args.batch_size * args.seq_len * args.grad_accum
 
+    lr_max_steps = args.lr_max_steps if args.lr_max_steps is not None else args.steps
+
     model.train()
     for step in range(start_step, args.steps):
         t0 = time.perf_counter()
-        lr = cosine_lr(step, args.steps, args.lr, args.min_lr, args.warmup_steps)
+        lr = cosine_lr(step, lr_max_steps, args.lr, args.min_lr, args.warmup_steps)
         for group in optimizer.param_groups:
             group["lr"] = lr
 
@@ -435,6 +437,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--grad-accum", type=int, default=1)
     parser.add_argument("--steps", type=int, default=100)
+    parser.add_argument(
+        "--lr-max-steps",
+        type=int,
+        default=None,
+        help="Total steps for cosine LR schedule (defaults to --steps; fix across --resume segments).",
+    )
+    parser.add_argument(
+        "--pad-id",
+        type=int,
+        default=None,
+        help="Override config.pad_id (use -100 for packed pretraining to unlock FlashAttention is_causal=True).",
+    )
     parser.add_argument("--lr", type=float, default=3e-3)
     parser.add_argument("--min-lr", type=float, default=3e-4)
     parser.add_argument("--warmup-steps", type=int, default=10)

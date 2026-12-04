@@ -246,3 +246,22 @@ def test_sampling_decoding_is_seeded_and_validates_args():
         model.generate(prompt, max_new_tokens=2, temperature=1.0, top_k=0)
     with pytest.raises(ValueError, match="top_p"):
         model.generate(prompt, max_new_tokens=2, temperature=1.0, top_p=1.5)
+
+
+def test_flash_sdpa_packed_is_causal_and_eos_generation_with_negative_pad_id():
+    """Packed pretraining uses pad_id=-100 to unlock is_causal=True + native GQA."""
+    torch.manual_seed(0)
+    ref = CausalLM(make_modern_config(use_flash_attn=False, pad_id=-100)).eval()
+    flash = CausalLM(make_modern_config(use_flash_attn=True, pad_id=-100)).eval()
+    flash.load_state_dict(ref.state_dict())
+
+    tokens = torch.randint(0, 128, (2, 12))
+    with torch.no_grad():
+        assert torch.allclose(flash(tokens), ref(tokens), atol=1e-5)
+
+    prompt = torch.randint(0, 128, (2, 5))
+    gen_cached = flash.generate(prompt, eos_id=0, max_new_tokens=6, use_cache=True)
+    gen_plain = flash.generate(prompt, eos_id=0, max_new_tokens=6, use_cache=False)
+    assert torch.equal(gen_cached, gen_plain)
+    assert (gen_cached >= 0).all()
+

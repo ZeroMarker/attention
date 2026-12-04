@@ -48,7 +48,7 @@ def prepare_dataset(
         enc = tiktoken.get_encoding(tiktoken_encoding)
         ids = enc.encode_ordinary(text)
         meta_vocab = enc.n_vocab
-        pad_id = enc.eot_token
+        pad_id = -100  # packed documents; never mask out eot_token
         bos_id = enc.eot_token
         eos_id = enc.eot_token
     elif backend == "bpe":

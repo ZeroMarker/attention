@@ -15,6 +15,18 @@ from .embeddings import apply_rotary_pos_emb
 from .utils import apply_mask, softmax_attention
 
 
+def _probe_sdpa_enable_gqa() -> bool:
+    try:
+        t = torch.empty(1, 1, 1, 2)
+        F.scaled_dot_product_attention(t, t, t, enable_gqa=True)
+        return True
+    except TypeError:
+        return False
+
+
+_SDPA_HAS_ENABLE_GQA = _probe_sdpa_enable_gqa()
+
+
 def scaled_dot_product_attention(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -105,6 +117,7 @@ class MultiHeadAttention(nn.Module):
         past_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
         use_cache: bool = False,
         rope_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
+        is_causal: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
         """Run multi-head (or grouped-query) attention.
 
@@ -148,23 +161,31 @@ class MultiHeadAttention(nn.Module):
 
         present = (k, v) if use_cache else None
 
-        if self.n_rep > 1:
-            k_attn = k.repeat_interleave(self.n_rep, dim=1)
-            v_attn = v.repeat_interleave(self.n_rep, dim=1)
-        else:
-            k_attn, v_attn = k, v
-
         if self.use_flash_attn:
-            attended = F.scaled_dot_product_attention(
-                q,
-                k_attn,
-                v_attn,
-                attn_mask=mask,
+            use_native_gqa = self.n_rep > 1 and _SDPA_HAS_ENABLE_GQA
+            if use_native_gqa:
+                k_attn, v_attn = k, v
+            elif self.n_rep > 1:
+                k_attn = k.repeat_interleave(self.n_rep, dim=1)
+                v_attn = v.repeat_interleave(self.n_rep, dim=1)
+            else:
+                k_attn, v_attn = k, v
+
+            sdpa_kwargs: dict[str, object] = dict(
+                attn_mask=None if (is_causal and mask is None) else mask,
                 dropout_p=self.dropout_p if self.training else 0.0,
-                is_causal=False,
+                is_causal=is_causal and mask is None,
             )
+            if use_native_gqa:
+                sdpa_kwargs["enable_gqa"] = True
+            attended = F.scaled_dot_product_attention(q, k_attn, v_attn, **sdpa_kwargs)
             weights: torch.Tensor | None = None
         else:
+            if self.n_rep > 1:
+                k_attn = k.repeat_interleave(self.n_rep, dim=1)
+                v_attn = v.repeat_interleave(self.n_rep, dim=1)
+            else:
+                k_attn, v_attn = k, v
             attended, weights = scaled_dot_product_attention(
                 q, k_attn, v_attn, mask, self.dropout
             )

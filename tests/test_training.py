@@ -102,3 +102,39 @@ def test_prepare_data_memmap_and_classic_ablation(tmp_path):
     )
     res = train_mod.run_training(args)
     assert res["val_loss"] > 0 and torch.isfinite(torch.tensor(res["val_loss"]))
+
+
+def test_lr_max_steps_keeps_cosine_schedule_monotonic_across_resume(tmp_path):
+    import json
+
+    save_dir = tmp_path / "resume_lr"
+    common = [
+        "--eval-interval", "5",
+        "--eval-batches", "2",
+        "--batch-size", "4",
+        "--seq-len", "32",
+        "--vocab-size", "280",
+        "--lr", "1e-3",
+        "--min-lr", "1e-4",
+        "--lr-max-steps", "20",
+        "--warmup-steps", "2",
+        "--pad-id", "-100",
+        "--flash-attn",
+        "--device", "cpu",
+        "--save-dir", str(save_dir),
+        "--sample-prompt", "",
+    ]
+    train_mod.run_training(train_mod.parse_args(common + ["--steps", "10"]))
+    train_mod.run_training(
+        train_mod.parse_args(common + ["--steps", "20", "--resume", str(save_dir / "checkpoint.pt")])
+    )
+
+    records = [
+        json.loads(line)
+        for line in (save_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    steps = [r["step"] for r in records]
+    lrs = [r["lr"] for r in records]
+    assert steps == [5, 10, 15, 20]
+    assert lrs[0] > lrs[1] > lrs[2] > lrs[3]
+

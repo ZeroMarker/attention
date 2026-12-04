@@ -61,6 +61,7 @@ class EncoderLayer(nn.Module):
         past_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
         use_cache: bool = False,
         rope_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
+        is_causal: bool = False,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
         """Run one Transformer block.
 
@@ -71,6 +72,7 @@ class EncoderLayer(nn.Module):
             past_kv: cached ``(k, v)`` for this layer from the previous step.
             use_cache: return the updated ``(k, v)``.
             rope_cos_sin: optional ``(cos, sin)`` tables for RoPE.
+            is_causal: pass ``is_causal=True`` to Flash SDPA when ``mask`` is None.
 
         Returns:
             ``(output, present)``; ``present`` is ``None`` unless ``use_cache``.
@@ -78,14 +80,14 @@ class EncoderLayer(nn.Module):
         if self.pre_norm:
             h = self.norm1(x)
             attended, _, present = self.self_attn(
-                h, h, h, mask, past_kv, use_cache, rope_cos_sin=rope_cos_sin
+                h, h, h, mask, past_kv, use_cache, rope_cos_sin=rope_cos_sin, is_causal=is_causal
             )
             x = x + self.dropout(attended)
             x = x + self.dropout(self.ffn(self.norm2(x)))
             return x, present
 
         attended, _, present = self.self_attn(
-            x, x, x, mask, past_kv, use_cache, rope_cos_sin=rope_cos_sin
+            x, x, x, mask, past_kv, use_cache, rope_cos_sin=rope_cos_sin, is_causal=is_causal
         )
         x = self.norm1(x + self.dropout(attended))
         x = self.norm2(x + self.dropout(self.ffn(x)))
@@ -110,6 +112,7 @@ class Encoder(nn.Module):
         past_key_values: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
         use_cache: bool = False,
         rope_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
+        is_causal: bool = False,
     ) -> tuple[torch.Tensor, list[tuple[torch.Tensor, torch.Tensor]] | None]:
         """Run the stack, optionally threading per-layer KV caches.
 
@@ -125,7 +128,9 @@ class Encoder(nn.Module):
         presents: list[tuple[torch.Tensor, torch.Tensor]] | None = [] if use_cache else None
         for index, layer in enumerate(self.layers):
             past_kv = past_key_values[index] if past_key_values is not None else None
-            x, present = layer(x, mask, past_kv, use_cache, rope_cos_sin=rope_cos_sin)
+            x, present = layer(
+                x, mask, past_kv, use_cache, rope_cos_sin=rope_cos_sin, is_causal=is_causal
+            )
             if presents is not None:
                 presents.append(present)
         return x, presents

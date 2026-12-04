@@ -155,10 +155,17 @@ class CausalLM(nn.Module):
         if tokens.ndim != 2:
             raise ValueError("tokens must have shape (batch, seq)")
 
+        is_causal = False
         if past_key_values is None:
             past_len = 0
             new_tokens = tokens
-            mask = build_self_attention_mask(tokens, self.config.pad_id, causal=True)
+            # When pad_id < 0 (packed sequences with no padding) and Flash SDPA is enabled,
+            # skip materializing the (B, 1, S, S) mask so PyTorch dispatches FlashAttention-2.
+            if self.config.use_flash_attn and self.config.pad_id < 0:
+                mask = None
+                is_causal = True
+            else:
+                mask = build_self_attention_mask(tokens, self.config.pad_id, causal=True)
         else:
             if len(past_key_values) != len(self.blocks.layers):
                 raise ValueError(
@@ -193,7 +200,12 @@ class CausalLM(nn.Module):
             hidden = self.positional_encoding(hidden, offset=past_len)
 
         hidden, presents = self.blocks(
-            hidden, mask, past_key_values, use_cache, rope_cos_sin=rope_cos_sin
+            hidden,
+            mask,
+            past_key_values,
+            use_cache,
+            rope_cos_sin=rope_cos_sin,
+            is_causal=is_causal,
         )
         if self.final_norm is not None:
             hidden = self.final_norm(hidden)
@@ -312,9 +324,10 @@ class CausalLM(nn.Module):
                 logits = None
 
                 if eos_id is not None:
+                    fill_id = self.config.pad_id if self.config.pad_id >= 0 else eos_id
                     next_token = torch.where(
                         finished,
-                        torch.full_like(next_token, self.config.pad_id),
+                        torch.full_like(next_token, fill_id),
                         next_token,
                     )
                     finished |= next_token.eq(eos_id)
