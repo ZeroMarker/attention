@@ -194,6 +194,16 @@ colab usage
 
 > 完整指标与曲线归档于 `~/llm/benchmarks/results/attention-stage3-small-l4.json` / `.jsonl`。
 
+#### 当前产物智能水平评估（Stage 3 114.1M，131.1M tokens）
+
+在本地 CPU 上以干净英文 prompt（`temperature=0.7, top_k=40, top_p=0.9`，注意 GPT-2 BPE prompt 末尾不留孤立空格）抽样评估：
+
+- **定位**：**早期预训练英文续写基座（Early-Pretrained Base LM）**。
+- **已具备能力**：基本英文主谓宾句法、标点与换行分段自然；具备弱主题联想（如 `Photosynthesis` → `oxygen/nutrients`，`Earth/Sun` → `planet/atmosphere`）。
+- **明显短板**：几乎无可靠事实知识（会出现明显胡说）、约 30–50 tokens 后易陷入复读循环；纯 FineWeb-Edu 英文续写基座，未经 SFT 对话微调，不具备指令跟随、推理与中文能力。
+- **原因与基线对照**：114M 模型的 Chinchilla 最优需约 **2.3B tokens**（GPT-2 Small 124M 用了 10B–40B tokens，典型 `val_ppl ~18–25`）；当前 131.1M tokens 仅占 Chinchilla 目标的 **5.7%**，距离涌现可靠常识还差约 20× 数据量。
+- **Checkpoint 兼容性备注**：`c7c9443` 将 RoPE 路径的 `TokenEmbedding` 改为 `scale=False`（去掉 `√d_model` 乘子）；因此 `c7c9443` 之前训练的 Stage 2 权重（`runs/stage2_mini*`）需在 `scale=True` 下加载，Stage 3 及之后权重均与当前代码完全一致。
+
 ---
 
 ## 6. 记录与复盘清单（每次运行必填）

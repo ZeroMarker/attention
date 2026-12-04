@@ -87,6 +87,6 @@ flowchart LR
 ## 6. 已知权衡与后续演进
 
 1. **小模型词表参数占比**：在 Stage 2 的 49.35M `mini` 模型中，`vocab=50257 × d_model=512` 的共享嵌入层占 **25.73M（52.1%）**，8 层 Transformer 主干仅占 **23.6M**，大分类头也贡献了显著显存与算力开销。后续若固定用 GPT-2 50k 词表，建议扩展至 `125M`（`small`: `d=768, L=12`）或加深至 `L=12` 提升非嵌入参数占比；若保持 50M 规模，可用 `16k–32k` 词表换取更高表征密度。
-2. **Embedding 缩放与初始化（已升级，Stage 3 验证）**：现代栈 `CausalLM`（`pre_norm=True` / `pos_encoding="rope"`）已切换为 GPT-2/LLaMA 风格 `N(0, 0.02)` + 残差输出投影（`w_o`、`w_down`）按 `1 / sqrt(2 * n_layers)` 缩放，并关闭 `sqrt(d_model)` 嵌入乘子；2017 Classic Post-LN + Sinusoidal 路径保留原版 Xavier uniform 与 `sqrt(d_model)` 缩放。
+2. **Embedding 缩放与初始化（已升级，Stage 3 验证）**：现代栈 `CausalLM`（`pre_norm=True` / `pos_encoding="rope"`）已于 `c7c9443` 切换为 GPT-2/LLaMA 风格 `N(0, 0.02)` + 残差输出投影（`w_o`、`w_down`）按 `1 / sqrt(2 * n_layers)` 缩放，并关闭 `sqrt(d_model)` 嵌入乘子；2017 Classic Post-LN + Sinusoidal 路径保留原版 Xavier uniform 与 `sqrt(d_model)` 缩放。注意 `c7c9443` 之前训练的 RoPE checkpoint 依赖旧的 `scale=True` 行为，跨版本加载需保持一致。
 3. **注意力投影偏置一致性**：`MultiHeadAttention` 的 `w_q/w_k/w_v/w_o` 目前默认 `bias=True`，与无 bias 的 `SwiGLU` / `RMSNorm` 略有差异；后续可新增配置项统一为无 bias 现代风格。
 4. **规模化路径**：单卡 L4 已覆盖 50M–125M 全参预训练；进一步扩展需引入文档边界 packing mask（防止跨文档注意力泄漏）、DDP/FSDP 分布式训练（ROADMAP §2.5）以及下游评测与对齐流程（Phase 3）。
