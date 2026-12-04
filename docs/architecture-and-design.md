@@ -79,7 +79,7 @@ flowchart LR
 |---|---|---|---|---|---|
 | **Stage 0 冒烟** | Kaggle T4 (15 GB) | `micro`（0.84M，现代栈，`fp16`） | 内置语料，200 步（150 + 50 `--resume`） | **204k–215k tok/s**，峰值显存 **513 MiB**，KV Cache 误差 `7.15e-7` | 全链路 GPU 训练、缓存推理与续训打通 |
 | **Stage 1 架构消融** | Kaggle T4 (15 GB) | `stage1`（9.84M `modern` vs 9.07M `classic`，`fp16` + Flash SDPA） | TinyStories 6 MB，1,200 步 / 19.7M tok | `modern` 最佳 **`val_ppl 10.56`**（600 步即 11.15）vs `classic` **11.95** | 现代栈在同预算与同墙钟时间下全面胜出，闭环 ROADMAP §1.2 |
-| **Stage 2 通用小模型（首轮）** | Colab L4 (22.5 GB) | `mini`（49.35M，`vocab=50257`，`bf16` + Flash SDPA + `torch.compile`） | FineWeb-Edu 120M 分片，1,500 步 / 98.3M tok（1,000 + 500 `--resume`） | 稳态 **54.5k tok/s**（**25.5%–27.0% MFU**），峰值显存 **12.7 GiB**，`val_ppl 1159.8 → 114.73`，实耗 **1.59 CU** | 50M 规模 L4 `bf16` + `compile` + FineWeb-Edu + 多段续训稳定跑通 |
+| **Stage 2 通用小模型（v1 → v2）** | Colab L4 (22.5 GB) | `mini`（49.35M，`vocab=50257`，`bf16` + Flash `is_causal` + 原生 GQA + `torch.compile`） | FineWeb-Edu 350M 分片，5,000 步 / 327.7M tok（2,500 + 2,500 `--resume`） | 均速 **57.8k tok/s**（稳态 **59.4k**，**28.6%–29.2% MFU**，较 v1 提速 +12%），显存 **12.56 GiB**，`val_ppl 411.0 → 47.78`，实耗 **4.26 CU** | Flash `is_causal` + 原生 GQA + `--lr-max-steps` 跨段单调续训全部实测生效 |
 
 ---
 

@@ -165,6 +165,21 @@ colab usage
   1. `pad_id=-100` + `use_flash_attn=True` 自动走 PyTorch SDPA `is_causal=True, attn_mask=None` + 原生 `enable_gqa=True` 零拷贝快路径，解锁 FlashAttention-2 并避免把 `<|endoftext|>` 当 padding 屏蔽；
   2. `train.py` 新增 `--lr-max-steps` 与 `--pad-id`，跨段 `--resume` 保持全局单调余弦退火。
 
+### Stage 2 v2 深化实测（2026-12-04，Colab NVIDIA L4，FineWeb-Edu，327.7M tokens）
+
+基于 `ZeroMarker/attention@71a7a07`（启用上述 FlashAttention `is_causal=True` + 原生 GQA + `pad_id=-100` + `--lr-max-steps 5000`），在 FineWeb-Edu 前 342,012 篇文档（`train=350.0M` / `val=2.0M` tokens，准备耗时 169.8s）上训练同款 49.35M `mini` 模型共 **5,000 步 / 327.7M tokens**（分两段 `0→2500` + `--resume 2500→5000`），与 v1 直接对比：
+
+| 指标 | Stage 2 v1（98.3M tok，显式 mask） | **Stage 2 v2（327.7M tok，Flash `is_causal` + 原生 GQA）** | 变化 |
+|---|---:|---:|---|
+| 稳态吞吐 | 54.5k tok/s | **59.1k–59.4k tok/s** | **+8.6%** |
+| 全程均速 / 有效算力 / MFU | 51.6k tok/s / 15.27 TFLOPS / 25.5% | **57.8k tok/s / 17.12 TFLOPS / 28.6%**（稳态 **29.2%**） | **+12.1% 均速 / +3.1pp MFU** |
+| 峰值显存 | 12,724.4 MiB | **12,560.5 MiB** | **-164 MiB** |
+| 步 1,500（98.3M tok）`val_ppl` | 114.73（`val_loss=4.7426`） | **73.62**（`val_loss=4.2989`） | **-41.1 PPL**（`pad_id=-100` + 未过早衰减 LR） |
+| 最终 `val_loss` / `val_ppl` | 4.7426 / 114.73 | **3.8666 / 47.78**（Segment 1 2500 步 `58.13` → Segment 2 5000 步 `47.78`） | 跨段余弦学习率严格单调（`3.48e-4 → 6.00e-5`） |
+| 实耗额度 / 耗时 | 1.59 CU / 1,906s | **4.26 CU**（`196.26 → 192.00 CU`）/ 5,665s | 本地权重：`runs/stage2_mini_v2/checkpoint.pt`（565 MB） |
+
+> 完整指标与曲线归档于 `~/llm/benchmarks/results/attention-stage2-mini-v2-l4.json` / `.jsonl`。
+
 ---
 
 ## 6. 记录与复盘清单（每次运行必填）
