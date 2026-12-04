@@ -77,6 +77,8 @@ python3 train.py --data-dir data/ts --preset stage1 --arch classic --flash-attn 
 | **4-bit QLoRA** | 7B–8B（如 Qwen3-8B / Llama-3.1-8B） | NF4 + bf16 compute + LoRA | ~12–16 GB | 5k–20k 条 | 1.5–3 小时 | **3.5–7.0 CU** |
 | **DPO 对齐** | 上述 SFT 后的 LoRA 权重 | QLoRA + DPO（TRL / Unsloth） | ~14–18 GB | 2k–10k 偏好对 | 0.5–1.5 小时 | **1.2–3.5 CU** |
 
+> **主线 B 实测闭环（2026-12-04）**：已在 Colab L4 完成 `Qwen/Qwen3-4B` bf16 LoRA SFT（HyperFrames 代码视频 1,952 条，2 Epochs，峰值显存 **17.26 GiB**，留出集 `val_ppl 4.704 → 1.995`，结构通过率 100%，实耗 8.54 CU），详见 `~/llm/docs/small-llm-finetune-2026.md` §5。
+
 ---
 
 ## 4. Colab CLI 标准执行流程
