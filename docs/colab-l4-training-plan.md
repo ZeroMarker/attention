@@ -14,6 +14,21 @@
 | 扣费速率 | **2.33 CU/hr**（空闲同样扣费） | 每月 200 CU（90 天滚动过期）≈ **85.8 小时 L4**；当前可用约 197.8 CU |
 | 会话约束 | AI Pro 无保障后台常驻；避免 `colab ssh` | 单次运行控制在 **≤ 2–3 小时**，每 15–30 分钟落盘 Checkpoint 并同步外部存储，结束立刻 `colab stop` |
 
+### Colab / Kaggle 高峰时段与推荐可用时段（UTC vs 北京时间）
+
+两个平台均为全球共享资源池，高峰时段与周周期互补，排期时建议按以下窗口调度（详见 `~/llm/docs/colab-peak-hours-2026.md` 与 `~/llm/docs/kaggle-t4-queue-2026.md`）：
+
+| 平台与机型 | 推荐可用时段（低峰） | 次选时段 | 高峰避坑时段 | 周周期规律 |
+|---|---|---|---|---|
+| **Colab L4 / A100**（付费 CU） | **02:00–08:00 UTC**<br>（北京 **10:00–16:00**） | **08:00–11:00 UTC**<br>（北京 **16:00–19:00**，L4/T4 仍稳） | **12:00–22:00 UTC**<br>（北京 **20:00–次日 06:00**，欧美重叠 + 北美全天） | **周末比周中更稳**；周二至周四最紧 |
+| **Kaggle T4 x2**（免费 30h/周） | **06:00–10:00 UTC**<br>（北京 **14:00–18:00**） | **22:00–02:00 UTC**<br>（北京 **06:00–10:00**） | **12:00–18:00 UTC**（北京 **20:00–次日 02:00**，排队可达 1–2 小时）<br>**02:00–06:00 UTC**（北京 **10:00–14:00**，亚欧次高峰） | **周二至周四最稳**；**周六 00:00 UTC（北京 08:00）起**每周配额重置，周六日极易拥堵 |
+
+**互补调度建议**：
+- **北京时间 10:00–14:00**：优先用 **Colab L4**（正值 Colab 全天最低峰，L4 通常 15–30s 即可分配；Kaggle 此时处于次高峰）。
+- **北京时间 14:00–18:00**：**双平台黄金窗口**，Colab L4 与 Kaggle T4 均处低峰；免费消融/小模型优先 Kaggle T4，24 GB / bf16 主力预训练用 Colab L4。
+- **北京时间 20:00–次日 02:00**：双平台叠加高峰，尽量避免新开长训练；若 Kaggle 轮询遇 `503` 或超时，**不要重复 push**，用 `kaggle kernels status` 跟进原任务。
+- **周末**：优先 **Colab L4**（避开 Kaggle 周六配额重置排队潮）。
+
 ---
 
 ## 2. 主线 A：`attention.CausalLM` 从零预训练（4 阶段）
@@ -128,6 +143,24 @@ colab usage
 - **收敛速度与质量全面胜出**：`modern` 在 **600 步（~126s）** 就达到 `val_ppl = 11.15`，按实际墙钟时间算比 `classic` 跑满 1,200 步（160s，PPL 11.95）还要快且更准，正式闭环 `ROADMAP.md` §1.2 验收标准。
 - **采样生成**：两组 9M 模型从零训练 3–4 分钟后均能续写出语法通顺的英文儿童短故事（完整样本与指标归档于 `~/llm/benchmarks/results/attention-stage1-ablation-t4.json`）。
 - **Stage 2 瓶颈已修复**：原纯 Python `ByteBPETokenizer.encode` 逐 100 KB 扫描 6 MB 耗时 478.3s；现已升级为**词级预切分（`\s+|\S+`）+ 唯一词计数训练 + 片段缓存**（6 MB 编码降至 **~0.2s**），同时 `prepare_data.py` 与 `train.py` 新增可选 `--backend tiktoken` 支持超大规模语料。
+
+### Stage 2 首轮实测（2026-12-04，Colab NVIDIA L4，FineWeb-Edu，98.3M tokens）
+
+使用 `~/llm/benchmarks/stage2_fineweb_mini.py`（`ZeroMarker/attention@12164ec`），在 `HuggingFaceFW/fineweb-edu` (`sample/10BT/000_00000.parquet`) 前 116,898 篇文档（`tiktoken gpt2`，`vocab=50257`，`train=120.0M` / `val=2.0M` tokens，数据准备仅 **68.5s**）上，训练 `mini`（**49,345,536 参数**，`d=512, L=8, H=8, KV=4, d_ff=1408, seq=1024, tie_word_embeddings=True`），开启 `bf16` + Flash SDPA + `torch.compile`，分两段验证 `--resume` 续训（`batch=16 × grad_accum=4 × seq=1024 = 65,536 tok/step`，`lr=6e-4 → 6e-5`）：
+
+| 项目 | 实测结果 |
+|---|---|
+| 硬件与软件 | NVIDIA L4（22,563 MiB）、PyTorch `2.14.1+cu130`、CUDA `13.0` |
+| 实耗额度 | **1.59 CU**（`197.85 → 196.26 CU`，含下载与 565 MB checkpoint 回传，训练结束后即刻 `colab stop`） |
+| 吞吐与 MFU | 稳态 **54.4k–54.6k tok/s**；全流程均速 **51.6k tok/s**（含 `torch.compile` 首次编译与周期性验证），有效算力 **15.27 TFLOPS**（实测 **25.5% MFU**，稳态约 **27.0% MFU**） |
+| 峰值显存 | **12,724.4 MiB**（占 22.5 GiB 的 56%，仍有余量支持更大 batch 或 125M 模型） |
+| Segment 1（0 → 1,000 步，65.5M tok） | 1,282.8s，`val_loss: 7.0560 → 5.7197 → 5.1195 → 4.8978`（`val_ppl: 1159.80 → 133.99`），`gnorm: 0.34–0.44` |
+| Segment 2（`--resume` 1,000 → 1,500 步，+32.8M tok） | 623.1s，`val_loss: 4.8978 → 4.8678 → 4.7865 → 4.7426`（`val_ppl: 133.99 → 114.73`），续训无缝衔接 |
+| 产物归档 | 完整曲线与样本：`~/llm/benchmarks/results/attention-stage2-mini-l4.json` / `.jsonl`；本地续训权重：`runs/stage2_mini/checkpoint.pt`（565 MB） |
+
+**结论与下一步**：
+- **Stage 2 工程链路全通**：单卡 L4 上 50M 模型 `bf16` + Flash SDPA + `torch.compile` + FineWeb-Edu `int32 memmap` + 多段 `--resume` 全部跑通，训练极其稳定（全程无 NaN/尖刺，`gnorm` 维持在 `0.34–0.44`）。
+- **继续推向 Chinchilla 1B token**：当前仅消耗 **98.3M tokens**（约 Chinchilla 目标 1B tokens 的 10%，且 50k 词表在通用百科语料上前期主要收敛词频与基础句法，尚未完全展开事实知识）；后续可直接加载本地 `runs/stage2_mini/checkpoint.pt`（后续可增加 `--lr-max-steps` 支持跨段连续余弦衰减）再跑 2–3 段（约 4–5 小时 / ~10 CU）推至 1B tokens，预期 `val_ppl` 可进一步降至 ~25–35。
 
 ---
 
