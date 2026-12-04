@@ -380,6 +380,7 @@ Xavier uniform initialization.
 │   ├── transformer.py     # encoder–decoder model and greedy generation
 │   └── utils.py           # mask helpers, attention numerics, initialization
 ├── docs/
+│   ├── architecture-and-design.md # architecture decisions, trade-offs & benchmarks
 │   ├── colab-l4-training-plan.md  # staged T4/L4 training plan, peak hours & logs
 │   └── transformer-evolution.md   # Transformer architecture evolution & papers
 ├── tests/                 # 91 unit tests covering all modules and training loop
@@ -416,6 +417,8 @@ Xavier uniform initialization.
 
 See [ROADMAP.md](ROADMAP.md) for the full model-development, training,
 evaluation, and deployment plan,
+[docs/architecture-and-design.md](docs/architecture-and-design.md) for a
+detailed breakdown of the architecture and technical choices,
 [docs/transformer-evolution.md](docs/transformer-evolution.md) for a curated
 overview of Transformer architecture evolution and landmark papers mapped to
 this repository, and
