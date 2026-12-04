@@ -5,6 +5,8 @@ means "mask out" (the corresponding logit is set to ``-inf`` before softmax).
 """
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -131,3 +133,23 @@ def initialize_weights(module: nn.Module) -> None:
             nn.init.xavier_uniform_(submodule.weight)
             if isinstance(submodule, nn.Linear) and submodule.bias is not None:
                 nn.init.zeros_(submodule.bias)
+
+
+def initialize_modern_weights(module: nn.Module, n_layers: int, std: float = 0.02) -> None:
+    """Apply GPT-2 / LLaMA-style normal initialization with residual scaling.
+
+    All linear and embedding weights start at ``N(0, std)`` with zero biases;
+    residual output projections (``w_o``, ``w_down``, ``linear2``) are scaled
+    by ``1 / sqrt(2 * n_layers)`` so residual-stream variance stays O(1) with
+    depth.
+    """
+    resid_std = std / math.sqrt(2.0 * max(1, n_layers))
+    for name, submodule in module.named_modules():
+        if isinstance(submodule, nn.Linear):
+            leaf = name.rsplit(".", 1)[-1]
+            s = resid_std if leaf in {"w_o", "w_down", "linear2"} else std
+            nn.init.normal_(submodule.weight, mean=0.0, std=s)
+            if submodule.bias is not None:
+                nn.init.zeros_(submodule.bias)
+        elif isinstance(submodule, nn.Embedding):
+            nn.init.normal_(submodule.weight, mean=0.0, std=std)

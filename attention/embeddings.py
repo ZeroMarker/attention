@@ -8,19 +8,22 @@ import torch.nn as nn
 
 
 class TokenEmbedding(nn.Module):
-    """Learned token embedding, scaled by ``sqrt(d_model)`` per the paper.
+    """Learned token embedding, optionally scaled by ``sqrt(d_model)`` per the 2017 paper.
 
-    The scaling keeps the magnitude of the embeddings comparable to the
-    positional encoding so that neither signal dominates the sum.
+    The scaling keeps the magnitude of the embeddings comparable to additive
+    sinusoidal positional encodings. Modern RoPE + Pre-RMSNorm stacks pass
+    ``scale=False``.
     """
 
-    def __init__(self, vocab_size: int, d_model: int) -> None:
+    def __init__(self, vocab_size: int, d_model: int, scale: bool = True) -> None:
         super().__init__()
         self.embedding = nn.Embedding(vocab_size, d_model)
         self.d_model = d_model
+        self.scale = scale
 
     def forward(self, tokens: torch.Tensor) -> torch.Tensor:
-        return self.embedding(tokens) * math.sqrt(self.d_model)
+        out = self.embedding(tokens)
+        return out * math.sqrt(self.d_model) if self.scale else out
 
 
 class PositionalEncoding(nn.Module):

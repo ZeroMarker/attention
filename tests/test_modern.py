@@ -265,3 +265,18 @@ def test_flash_sdpa_packed_is_causal_and_eos_generation_with_negative_pad_id():
     assert torch.equal(gen_cached, gen_plain)
     assert (gen_cached >= 0).all()
 
+
+def test_modern_causal_lm_uses_residual_scaled_normal_init_and_unscaled_embedding():
+    torch.manual_seed(0)
+    cfg = TransformerConfig.small(vocab_size=256, d_model=128, n_head=4, n_kv_head=2, n_layers=8, d_ff=256)
+    model = CausalLM(cfg)
+    assert model.token_embedding.scale is False
+    # Residual output projection std should be scaled by 1/sqrt(2*n_layers) = 1/4 vs w_q (std=0.02)
+    wq_std = model.blocks.layers[0].self_attn.w_q.weight.std().item()
+    wo_std = model.blocks.layers[0].self_attn.w_o.weight.std().item()
+    wd_std = model.blocks.layers[0].ffn.w_down.weight.std().item()
+    assert 0.015 < wq_std < 0.025
+    assert wo_std < wq_std * 0.4
+    assert wd_std < wq_std * 0.4
+
+

@@ -30,6 +30,7 @@ from .norm import make_norm
 from .utils import (
     build_cached_self_attention_mask,
     build_self_attention_mask,
+    initialize_modern_weights,
     initialize_weights,
 )
 
@@ -64,7 +65,11 @@ class CausalLM(nn.Module):
         super().__init__()
         self.config = config
 
-        self.token_embedding = TokenEmbedding(config.vocab_size, config.d_model)
+        self.token_embedding = TokenEmbedding(
+            config.vocab_size,
+            config.d_model,
+            scale=(config.pos_encoding != "rope"),
+        )
         if config.pos_encoding == "rope":
             self.positional_encoding: PositionalEncoding | None = None
             self.embed_dropout: nn.Dropout | None = nn.Dropout(config.dropout)
@@ -97,7 +102,10 @@ class CausalLM(nn.Module):
         )
         self.output_proj = nn.Linear(config.d_model, config.vocab_size, bias=False)
 
-        initialize_weights(self)
+        if config.pre_norm:
+            initialize_modern_weights(self, config.n_layers)
+        else:
+            initialize_weights(self)
 
         if config.tie_word_embeddings:
             self.output_proj.weight = self.token_embedding.embedding.weight

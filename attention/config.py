@@ -71,6 +71,7 @@ class TransformerConfig:
             pre_norm=True,
             pos_encoding="rope",
             tie_word_embeddings=True,
+            use_flash_attn=True,
         )
         defaults.update(overrides)
         return cls(**defaults)  # type: ignore[arg-type]
@@ -136,6 +137,7 @@ class TransformerConfig:
             pre_norm=True,
             pos_encoding="rope",
             tie_word_embeddings=True,
+            use_flash_attn=True,
         )
         defaults.update(overrides)
         return cls(**defaults)  # type: ignore[arg-type]
