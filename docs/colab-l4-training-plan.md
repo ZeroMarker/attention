@@ -180,6 +180,20 @@ colab usage
 
 > 完整指标与曲线归档于 `~/llm/benchmarks/results/attention-stage2-mini-v2-l4.json` / `.jsonl`。
 
+### Stage 3 基线实测（2026-12-04，Colab NVIDIA L4，114.1M `small`，131.1M tokens）
+
+基于 `ZeroMarker/attention@c7c9443`（新增 GPT-2/LLaMA 风格 `N(0, 0.02)` + 残差投影 `1/√(2L)` 缩放初始化 + RoPE 关闭 `√d_model` 嵌入乘子），在 FineWeb-Edu 160M 分片（`pad_id=-100`）上训练 `small`（**114,138,624 参数**，`d=768, L=12, H=12, KV=4, d_ff=2048, seq=1024, vocab=50257`，非嵌入主干占比 **66.2%**），`batch=8 × grad_accum=8 × seq=1024 = 65,536 tok/step`，分两段（`0→1200` + `--resume 1200→2000`，`--lr-max-steps 2000`）：
+
+| 项目 | 实测结果 | 与 Stage 2 v2（49.35M）同预算对照 |
+|---|---|---|
+| 吞吐与 MFU | 稳态 **34.0k–34.2k tok/s**；均速 **32.8k tok/s**（**22.47 TFLOPS / 37.5% MFU**，稳态 **39.0% MFU**） | MFU 从 28.6% 跃升至 **37.5%–39.0%**（+9–10pp） |
+| 峰值显存 | **9,151.5 MiB**（仅占 L4 22.5 GiB 的 40.6%） | 反而低于 50M（12.56 GiB，因微批 `batch=8` 减半 50k logits 缓存） |
+| 步 1,000（65.5M tok）`val_ppl` | **75.60**（`val_loss=4.3254`） | 领先 50M v2（`95.30`）**19.7 PPL** |
+| 步 2,000（131.1M tok）`val_ppl` | **54.96**（`val_loss=4.0065`，Segment 1 `67.37` → Segment 2 `54.96`） | 领先 50M v2 同 2,000 步（`63.94`）**9.0 PPL** |
+| 实耗额度 / 耗时 | **3.15 CU**（`191.77 → 188.62 CU`）/ 3,995s | 本地权重：`runs/stage3_small/checkpoint.pt`（~1.3 GB） |
+
+> 完整指标与曲线归档于 `~/llm/benchmarks/results/attention-stage3-small-l4.json` / `.jsonl`。
+
 ---
 
 ## 6. 记录与复盘清单（每次运行必填）

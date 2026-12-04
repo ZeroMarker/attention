@@ -80,12 +80,13 @@ flowchart LR
 | **Stage 0 冒烟** | Kaggle T4 (15 GB) | `micro`（0.84M，现代栈，`fp16`） | 内置语料，200 步（150 + 50 `--resume`） | **204k–215k tok/s**，峰值显存 **513 MiB**，KV Cache 误差 `7.15e-7` | 全链路 GPU 训练、缓存推理与续训打通 |
 | **Stage 1 架构消融** | Kaggle T4 (15 GB) | `stage1`（9.84M `modern` vs 9.07M `classic`，`fp16` + Flash SDPA） | TinyStories 6 MB，1,200 步 / 19.7M tok | `modern` 最佳 **`val_ppl 10.56`**（600 步即 11.15）vs `classic` **11.95** | 现代栈在同预算与同墙钟时间下全面胜出，闭环 ROADMAP §1.2 |
 | **Stage 2 通用小模型（v1 → v2）** | Colab L4 (22.5 GB) | `mini`（49.35M，`vocab=50257`，`bf16` + Flash `is_causal` + 原生 GQA + `torch.compile`） | FineWeb-Edu 350M 分片，5,000 步 / 327.7M tok（2,500 + 2,500 `--resume`） | 均速 **57.8k tok/s**（稳态 **59.4k**，**28.6%–29.2% MFU**，较 v1 提速 +12%），显存 **12.56 GiB**，`val_ppl 411.0 → 47.78`，实耗 **4.26 CU** | Flash `is_causal` + 原生 GQA + `--lr-max-steps` 跨段单调续训全部实测生效 |
+| **Stage 3 114M 基线** | Colab L4 (22.5 GB) | `small`（114.1M，`d=768, L=12`，现代残差缩放初始化 + Flash `is_causal` + 原生 GQA） | FineWeb-Edu 160M 分片，2,000 步 / 131.1M tok（1,200 + 800 `--resume`） | 均速 **32.8k tok/s**（稳态 **34.0k**，**37.5%–39.0% MFU**），显存仅 **9.15 GiB**，`val_ppl 324.2 → 54.96`，实耗 **3.15 CU** | 12 层主干占比 66.2% 使 MFU 突破 39%，同 2,000 步领先 50M 模型 9.0 PPL |
 
 ---
 
 ## 6. 已知权衡与后续演进
 
 1. **小模型词表参数占比**：在 Stage 2 的 49.35M `mini` 模型中，`vocab=50257 × d_model=512` 的共享嵌入层占 **25.73M（52.1%）**，8 层 Transformer 主干仅占 **23.6M**，大分类头也贡献了显著显存与算力开销。后续若固定用 GPT-2 50k 词表，建议扩展至 `125M`（`small`: `d=768, L=12`）或加深至 `L=12` 提升非嵌入参数占比；若保持 50M 规模，可用 `16k–32k` 词表换取更高表征密度。
-2. **Embedding 缩放与初始化**：当前 [TokenEmbedding](../attention/embeddings.py) 保留 2017 原版 `× sqrt(d_model)` 缩放，[initialize_weights](../attention/utils.py) 统一采用 Xavier uniform。在 Pre-RMSNorm + RoPE + Weight Tying 下，未来从零启动 125M（Stage 3）时可切换为现代 `N(0, 0.02)` 初始化 + 残差输出投影（`w_o`、`w_down`）按 `1 / sqrt(2 * n_layers)` 缩放，并去掉 `sqrt(d_model)` 乘子。
+2. **Embedding 缩放与初始化（已升级，Stage 3 验证）**：现代栈 `CausalLM`（`pre_norm=True` / `pos_encoding="rope"`）已切换为 GPT-2/LLaMA 风格 `N(0, 0.02)` + 残差输出投影（`w_o`、`w_down`）按 `1 / sqrt(2 * n_layers)` 缩放，并关闭 `sqrt(d_model)` 嵌入乘子；2017 Classic Post-LN + Sinusoidal 路径保留原版 Xavier uniform 与 `sqrt(d_model)` 缩放。
 3. **注意力投影偏置一致性**：`MultiHeadAttention` 的 `w_q/w_k/w_v/w_o` 目前默认 `bias=True`，与无 bias 的 `SwiGLU` / `RMSNorm` 略有差异；后续可新增配置项统一为无 bias 现代风格。
 4. **规模化路径**：单卡 L4 已覆盖 50M–125M 全参预训练；进一步扩展需引入文档边界 packing mask（防止跨文档注意力泄漏）、DDP/FSDP 分布式训练（ROADMAP §2.5）以及下游评测与对齐流程（Phase 3）。
