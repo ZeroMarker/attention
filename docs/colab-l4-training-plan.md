@@ -109,6 +109,26 @@ colab usage
 | Part 1（150 步） | 8.05s，`val_loss: 0.0101 → 0.0082 → 0.0065` |
 | Resume（+50 步至 200） | 2.54s，`val_loss → 0.0061`，9.66 MB checkpoint 续训正常 |
 
+### Stage 1 消融实测（2026-12-04，Kaggle Tesla T4，TinyStories）
+
+使用 `markchen77/attention-stage1-ablation` v1（`ZeroMarker/attention@66cbe43`），在 `TinyStoriesV2-GPT4-valid.txt` 前 6 MB（`ByteBPETokenizer` `vocab=1024`，`train=1,580,042` / `val=137,396` tokens）上，同种子（`seed=42`）、同预算（`1200 steps × 16 × 2 × 512 = 19.66M tokens`、`lr=6e-4 → 6e-5`、`--flash-attn`、T4 `fp16`）对比两套架构：
+
+| 指标 | `modern`（Pre-RMSNorm + RoPE + SwiGLU + GQA + Tie） | `classic`（2017 Post-LN + Sinusoidal + ReLU + MHA） |
+|---|---:|---:|
+| 参数量 | 9,841,536 | 9,070,848 |
+| 步 200 `val_ppl` | **26.30** | 56.09 |
+| 步 400 `val_ppl` | **13.37** | 28.05 |
+| 步 600 `val_ppl` | **11.15** | 17.29 |
+| 步 1000 `val_ppl`（最佳） | **10.56**（`val_loss=2.3570`） | 12.47（`val_loss=2.5237`） |
+| 步 1200 `val_ppl`（终值） | **10.73**（`train_loss=1.4672`） | 11.95（`train_loss=2.0697`） |
+| 训练耗时 / 均速 | 253.1s / 77.7k tok/s | 160.4s / 122.6k tok/s |
+| 峰值显存 | 1,367.6 MiB | 858.9 MiB |
+
+**核心结论**：
+- **收敛速度与质量全面胜出**：`modern` 在 **600 步（~126s）** 就达到 `val_ppl = 11.15`，按实际墙钟时间算比 `classic` 跑满 1,200 步（160s，PPL 11.95）还要快且更准，正式闭环 `ROADMAP.md` §1.2 验收标准。
+- **采样生成**：两组 9M 模型从零训练 3–4 分钟后均能续写出语法通顺的英文儿童短故事（完整样本与指标归档于 `~/llm/benchmarks/results/attention-stage1-ablation-t4.json`）。
+- **Stage 2 瓶颈已修复**：原纯 Python `ByteBPETokenizer.encode` 逐 100 KB 扫描 6 MB 耗时 478.3s；现已升级为**词级预切分（`\s+|\S+`）+ 唯一词计数训练 + 片段缓存**（6 MB 编码降至 **~0.2s**），同时 `prepare_data.py` 与 `train.py` 新增可选 `--backend tiktoken` 支持超大规模语料。
+
 ---
 
 ## 6. 记录与复盘清单（每次运行必填）

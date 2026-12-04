@@ -211,7 +211,17 @@ def run_training(args: argparse.Namespace) -> dict[str, float]:
         start_step = int(ckpt["step"])
     else:
         if args.data_dir:
-            tokenizer = ByteBPETokenizer.load(Path(args.data_dir) / "tokenizer.json")
+            data_dir_path = Path(args.data_dir)
+            tok_path = data_dir_path / "tokenizer.json"
+            if tok_path.exists():
+                tokenizer = ByteBPETokenizer.load(tok_path)
+                vocab_size = tokenizer.vocab_size
+                pad_id = tokenizer.PAD_ID
+            else:
+                meta = json.loads((data_dir_path / "meta.json").read_text(encoding="utf-8"))
+                tokenizer = ByteBPETokenizer()  # placeholder when external backend used
+                vocab_size = int(meta["vocab_size"])
+                pad_id = int(meta["pad_id"])
         else:
             text = (
                 Path(args.data).read_text(encoding="utf-8")
@@ -219,6 +229,8 @@ def run_training(args: argparse.Namespace) -> dict[str, float]:
                 else DEFAULT_CORPUS
             )
             tokenizer = ByteBPETokenizer.train(text, vocab_size=args.vocab_size)
+            vocab_size = tokenizer.vocab_size
+            pad_id = tokenizer.PAD_ID
 
         preset_map = {
             "micro": TransformerConfig.micro,
@@ -227,10 +239,10 @@ def run_training(args: argparse.Namespace) -> dict[str, float]:
             "small": TransformerConfig.small,
         }
         overrides: dict[str, object] = dict(
-            vocab_size=tokenizer.vocab_size,
+            vocab_size=vocab_size,
             max_seq_len=args.seq_len,
             dropout=args.dropout,
-            pad_id=tokenizer.PAD_ID,
+            pad_id=pad_id,
         )
         if args.flash_attn:
             overrides["use_flash_attn"] = True

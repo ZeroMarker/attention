@@ -41,7 +41,7 @@ Goal: a scaffold that *trains stably* and generates text.
 | # | Milestone | Details | Done when |
 |---|---|---|---|
 | 1.1 ✅ | Causal LM wrapper | `attention/causal.py`: decoder-only stack (reuses the post-norm encoder block — a decoder-only block *is* self-attention + FFN, with causality carried entirely by the mask, so both paths share one implementation), causal mask on every self-attention layer, `forward(tokens) -> logits (B, S, V)`; `generate(prompt, eos_id, max_new_tokens)` mirrors the encoder-decoder greedy API | Done — see [Notes on §1.1](#notes-on-11) |
-| 1.2 ✅ | Modern building blocks | `RMSNorm`, **RoPE**, **SwiGLU**, **GQA** (`n_kv_head`), and `pre_norm` + `final_norm` (all opt-in via `TransformerConfig`) | Implemented with unit & cache-equivalence tests (`tests/test_modern.py`) |
+| 1.2 ✅ | Modern building blocks | `RMSNorm`, **RoPE**, **SwiGLU**, **GQA** (`n_kv_head`), and `pre_norm` + `final_norm` (all opt-in via `TransformerConfig`) | Verified on TinyStories T4 ablation: `modern` reaches best `val_ppl 10.56` vs `classic 11.95` at equal 19.7M-token budget (see `docs/colab-l4-training-plan.md`) |
 | 1.3 ✅ | KV cache | Cache K/V per layer across decode steps; `generate()` streams one token at a time | Done — see [Notes on §1.3](#notes-on-13) |
 | 1.4 ✅ | Tokenizer | From-scratch byte-level BPE tokenizer (`attention/tokenizer.py`, `ByteBPETokenizer`) with `<pad>/<bos>/<eos>` and JSON save/load | Round-trip `decode(encode(x)) == x` verified on Unicode text |
 | 1.5 ✅ | Weight tying | Share input embedding and output head (`tie_word_embeddings=True`) | Params drop by `vocab × d_model`; verified in `tests/test_modern.py` |
